@@ -105,7 +105,8 @@ class Media implements ContentMediaService {
   }
 
   @override
-  Future<Uint8List?> fetchBytes(String id, {String? contentVersion}) async {
+  Future<Uint8List?> fetchBytes(String id,
+      {String? contentVersion, bool Function()? isCurrent}) async {
     networkRequests.add(id);
     return live[id];
   }
@@ -120,7 +121,8 @@ class SlowMedia extends Media {
   final image = Completer<Uint8List?>();
   final icon = Completer<Uint8List?>();
   @override
-  Future<Uint8List?> fetchBytes(String id, {String? contentVersion}) {
+  Future<Uint8List?> fetchBytes(String id,
+      {String? contentVersion, bool Function()? isCurrent}) {
     networkRequests.add(id);
     return id.startsWith('image-') ? image.future : icon.future;
   }

@@ -16,12 +16,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:student_platform/src/config/supabase_config.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
+import 'package:student_platform/src/core/online_side_effect_barrier.dart';
 import 'package:student_platform/src/core/session_capabilities.dart';
 import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
 import 'package:student_platform/src/ui/home/cached_home_schedule_reader.dart';
 import 'package:student_platform/src/ui/home/home_snapshot_cache.dart';
 import 'package:student_platform/src/ui/home/news_image_disk_cache.dart';
 import 'package:student_platform/src/ui/info/content_media_service.dart';
+import 'package:student_platform/src/ui/navigation/navigation_screen.dart';
 import 'package:student_platform/src/ui/profile/profile_feed_service.dart';
 import 'package:student_platform/src/ui/profile/profile_screen.dart';
 import 'package:student_platform/src/ui/schedule/schedule_month_cache.dart';
@@ -182,9 +184,13 @@ void main() {
     'cached-slow-online',
     'cached-offline',
     'empty-cache',
+    'legacy-array',
+    'ready-before-profile-selection',
+    'online-expired-grant',
     'live-replacement-removal',
     'offline-mismatched-owner',
     'offline-expired-grant',
+    'revoked-during-prewarm',
   ];
   for (var index = 0; index < cases.length; index++) {
     final mode = cases[index];
@@ -193,9 +199,15 @@ void main() {
     ) async {
       final replacement = mode == 'live-replacement-removal';
       final mismatched = mode == 'offline-mismatched-owner';
-      final expired = mode == 'offline-expired-grant';
-      final offline = mode == 'cached-offline' || mismatched || expired;
-      final empty = mode == 'empty-cache';
+      final offlineExpired = mode == 'offline-expired-grant';
+      final onlineExpired = mode == 'online-expired-grant';
+      final expired = offlineExpired || onlineExpired;
+      final offline = mode == 'cached-offline' || mismatched || offlineExpired;
+      final legacy = mode == 'legacy-array';
+      final revoked = mode == 'revoked-during-prewarm';
+      final readyBeforeSelection = mode == 'ready-before-profile-selection';
+      final empty = mode == 'empty-cache' || legacy || readyBeforeSelection || revoked;
+      final prepareFromHome = empty || onlineExpired;
       final owner = '82177b25-8dc2-4dc1-9e16-d3797bf6541$index';
       final sessionId = 'b7e0298e-2300-43ec-8a0a-9ead42945c9$index';
       final cardId = 'd9092452-0209-46d8-a510-9eac2d6bc28$index';
@@ -220,7 +232,7 @@ void main() {
           'title': _title,
           'subtitle': 'Фотография промобаннера из локального кэша',
           'cta_label': 'Открыть',
-          'card_variant': 'image_full',
+          'card_variant': prepareFromHome ? 'image_overlay' : 'image_full',
           'image_asset_id': asset,
         },
       };
@@ -231,22 +243,51 @@ void main() {
           'image_asset_id': replacementAsset,
         },
       };
+      final about = <String, dynamic>{
+        ...promo,
+        'id': 'f8bb0452-0209-46d8-a510-9eac2d6bc28$index',
+        'sort_order': 1,
+        'payload': {
+          'title': 'О нас',
+          'subtitle': 'Текстовая карточка вторая по порядку',
+          'cta_label': 'Открыть',
+          'card_variant': 'gradient_text',
+        },
+      };
+      final textThird = <String, dynamic>{
+        ...about,
+        'id': 'f8bb0452-0209-46d8-a510-9eac2d6bc29$index',
+        'sort_order': 2,
+        'payload': {
+          ...(about['payload'] as Map<String, dynamic>),
+          'title': 'Третья карточка',
+        },
+      };
       expect(ManagedProfileFeedCard.tryParse(promo), isNotNull);
-      var returnedRows = <Map<String, dynamic>>[promo];
+      expect(ManagedProfileFeedCard.tryParse(about), isNotNull);
+      expect(ManagedProfileFeedCard.tryParse(textThird), isNotNull);
+      var returnedRows = <Map<String, dynamic>>[
+        promo,
+        if (prepareFromHome) ...[about, textThird],
+      ];
       var placementCalls = 0;
       final bytes = await _promoBytes();
       final expectedHash = sha256.convert(bytes).toString();
       final replacementBytes =
-          replacement ? await _promoBytes(_replacementColor) : null;
+          replacement || legacy ? await _promoBytes(_replacementColor) : null;
       final replacementHash = replacementBytes == null
           ? null
           : sha256.convert(replacementBytes).toString();
-      final media =
-          empty ? await HttpServer.bind(InternetAddress.loopbackIPv4, 0) : null;
+      final media = prepareFromHome
+          ? await HttpServer.bind(InternetAddress.loopbackIPv4, 0)
+          : null;
       sockets.mediaPort = media?.port;
       final rejectedAtStart = sockets.rejected;
       final mediaRequested = Completer<void>();
+      final mediaSent = Completer<void>();
       final releaseMedia = Completer<void>();
+      final releaseGrant = Completer<void>();
+      var grantCalls = 0;
       final releaseRpc = Completer<void>();
       final calls = <String>[];
       final mediaPath = '/profile-promo-synthetic.png';
@@ -261,6 +302,7 @@ void main() {
         request.response.headers.contentType = ContentType('image', 'png');
         request.response.add(bytes);
         await request.response.close();
+        if (!mediaSent.isCompleted) mediaSent.complete();
       });
       final localUrl = 'http://127.0.0.1:${media?.port ?? 1}$mediaPath';
       final cacheKey = '$owner|$asset|$cardId|0';
@@ -275,6 +317,9 @@ void main() {
           });
       SharedPreferences.setMockInitialValues({
         'user': jsonEncode(profile),
+        if (legacy)
+          '${ProfileFeedService.keyPrefix}__$owner':
+              jsonEncode([replacementPromo]),
         if (!empty)
           '${ProfileFeedService.keyPrefix}__$owner': jsonEncode({
             'owner':
@@ -283,7 +328,8 @@ void main() {
             'rows': [promo],
           }),
         if (!empty) 'content_media_url_v2__$cacheKey': grant(expired: expired),
-        if (replacement) 'content_media_url_v2__$replacementKey': grant(),
+        if (replacement || legacy)
+          'content_media_url_v2__$replacementKey': grant(),
       });
       final directory = await getTemporaryDirectory();
       final root = Directory('${directory.path}/content_media_images_v1');
@@ -313,7 +359,15 @@ void main() {
               headers: {'content-type': 'application/json'},
             );
         if (path == '/functions/v1/content-media') {
-          if (empty) {
+          if (prepareFromHome) {
+            final body = jsonDecode(request.body) as Map;
+            if (body['assetId'] != asset) {
+              return http.Response(
+                  'No grant for the obsolete fixture asset', 403,
+                  request: request);
+            }
+            grantCalls++;
+            if (onlineExpired) await releaseGrant.future;
             return json({
               'signedUrl': localUrl,
               'expiresIn': 3600,
@@ -327,8 +381,10 @@ void main() {
           );
         }
         if (path == '/rest/v1/rpc/get_my_content_for_placement') {
+          final body = jsonDecode(request.body) as Map;
+          if (body['p_placement'] != 'profile_feed') return json([]);
           placementCalls++;
-          if (!empty) await releaseRpc.future;
+          await releaseRpc.future;
           return json(returnedRows);
         }
         if (path == '/rest/v1/users') return json([profile]);
@@ -398,7 +454,9 @@ void main() {
       }
 
       final boundary = GlobalKey();
-      final active = ValueNotifier(empty);
+      final barrier = OnlineSideEffectBarrier(
+          ownerIsCurrent: () => scope.isCurrent(permitOwner));
+      final active = ValueNotifier(false);
       final revision = ValueNotifier(0);
       final chats = offline ? _OfflineChats() : null;
       final promoCard = find.byWidgetPredicate(
@@ -425,8 +483,39 @@ void main() {
             card: promoCard,
             expectedHash: expectedHash,
           );
+      var profileSelections = 0;
+      int selectedTab() => tester
+          .widget<StudentWorkspaceFrame>(find.byType(StudentWorkspaceFrame))
+          .index;
+      final carousel = find.byType(StudentProfileFeedCarousel);
+      Iterable<String> visibleCardIds() => tester
+          .widget<StudentProfileFeedCarousel>(carousel)
+          .cards
+          .map((item) => item.id);
+      void expectFullAuthoredOrder() {
+        expect(visibleCardIds(), [cardId, about['id'], textThird['id']]);
+        expect(tester.getCenter(promoCard).dx,
+            closeTo(tester.getCenter(carousel).dx, 12),
+            reason:
+                'The decoded first-position promo replaces the interim text at the center');
+      }
+
+      Future<double> expectTextWhileImagePending() async {
+        await until(
+            () => find.text('О нас').hitTestable().evaluate().isNotEmpty,
+            'Available authored text cards are shown while image bytes are held');
+        expect(visibleCardIds(), [about['id'], textThird['id']]);
+        expect(promoCard, findsNothing);
+        return tester.getTopLeft(find.text('Учёба')).dy;
+      }
+
       Future<void> go(String tab) async {
-        await tester.tap(find.text(tab));
+        if (tab == 'Профиль') profileSelections++;
+        final text = find.text(tab);
+        final button = prepareFromHome
+            ? find.descendant(of: find.byType(StudentBottomNav), matching: text)
+            : text;
+        await tester.tap(button);
         await tester.pump();
       }
 
@@ -439,98 +528,142 @@ void main() {
               child: MaterialApp(
                 theme: ProductTheme.build(),
                 debugShowCheckedModeBanner: false,
-                home: ValueListenableBuilder<bool>(
-                  valueListenable: active,
-                  builder: (_, visible, profileTab) => Scaffold(
-                    body: IndexedStack(
-                      index: visible ? 0 : 1,
-                      children: [
-                        profileTab!,
-                        const Center(child: Text('Другой раздел')),
-                      ],
-                    ),
-                    bottomNavigationBar: SafeArea(
-                      top: false,
-                      child: Row(
-                        children: [
-                          TextButton(
-                            onPressed: () => active.value = false,
-                            child: const Text('Главная'),
+                home: prepareFromHome
+                    ? NavigationScreen(onlineBarrier: barrier)
+                    : ValueListenableBuilder<bool>(
+                        valueListenable: active,
+                        builder: (_, visible, profileTab) => Scaffold(
+                          body: IndexedStack(
+                            index: visible ? 0 : 1,
+                            children: [
+                              profileTab!,
+                              const Center(child: Text('Другой раздел')),
+                            ],
                           ),
-                          TextButton(
-                            onPressed: () => active.value = true,
-                            child: const Text('Профиль'),
+                          bottomNavigationBar: SafeArea(
+                            top: false,
+                            child: Row(
+                              children: [
+                                TextButton(
+                                  onPressed: () => active.value = false,
+                                  child: const Text('Главная'),
+                                ),
+                                TextButton(
+                                  onPressed: () => active.value = true,
+                                  child: const Text('Профиль'),
+                                ),
+                              ],
+                            ),
                           ),
-                        ],
+                        ),
+                        child: ValueListenableBuilder<int>(
+                          valueListenable: revision,
+                          builder: (_, stamp, __) => ProfileScreen(
+                            key: ValueKey(stamp),
+                            activeListenable: active,
+                            cachedReader: reader,
+                            cachedChats: chats,
+                            cachedCapabilities: offline ? caps : null,
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  child: ValueListenableBuilder<int>(
-                    valueListenable: revision,
-                    builder: (_, stamp, __) => ProfileScreen(
-                      key: ValueKey(stamp),
-                      activeListenable: active,
-                      cachedReader: reader,
-                      cachedChats: chats,
-                      cachedCapabilities: offline ? caps : null,
-                    ),
-                  ),
-                ),
               ),
             ),
           ),
         );
 
-        if (empty) {
-          await until(
-            () => profileScreen.evaluate().isNotEmpty,
-            'An empty media cache does not withhold the header',
-          );
-          expect(find.text(_profileName), findsOneWidget);
-          expect(find.byType(StudentProfileFeedCard), findsNothing);
-          await _capture(tester, boundary, '$mode-first-profile');
-          await until(
-            () => mediaRequested.isCompleted,
-            'Published synthetic promo requests media',
-          );
-          expect(
-            promoCard,
-            findsNothing,
-            reason: 'No fallback banner before the photo is ready',
-          );
-          final study = find.text('Учёба');
-          final studyBefore = tester.getRect(study);
-          releaseMedia.complete();
-          final diskWait = Stopwatch()..start();
-          Uint8List? persisted;
-          while (persisted == null &&
-              diskWait.elapsed < const Duration(seconds: 6)) {
-            await tester.pump(const Duration(milliseconds: 16));
-            // A fresh memory cache and index reader prove this is a disk copy.
-            persisted = await NewsImageDiskCache(
-              memory: NewsImageBytesCache(),
-              rootOverride: () => root,
-            ).peek(diskKey);
+        if (prepareFromHome) {
+          await until(() => placementCalls > 0,
+              'Authorized Profile placement must begin on Home');
+          expect(selectedTab(), 0);
+          expect(profileScreen, findsNothing);
+          expect(profileSelections, 0);
+          await _capture(tester, boundary, '$mode-prewarming-home');
+          if (revoked) {
+            releaseRpc.complete();
+            await until(() => mediaRequested.isCompleted,
+                'Authorized download is pending while Home stays visible');
+            expect(await barrier.closeAndDrain(
+                timeout: const Duration(milliseconds: 100)), isTrue);
+            releaseMedia.complete();
+            await until(() => mediaSent.isCompleted, 'Late media response arrives');
+            for (var frame = 0; frame < 6; frame++) {
+              await tester.pump(const Duration(milliseconds: 16));
+            }
+            expect(await disk.peek(diskKey), isNull);
+            await go('Профиль');
+            expect(promoCard, findsNothing);
+            expect(sockets.rejected, rejectedAtStart);
+            debugPrint('IOS_PROFILE_PROMO_REVOKED_PREWARM_DRAINS');
+            return;
           }
-          expect(
-            persisted,
-            orderedEquals(bytes),
-            reason: 'Signed image received and persisted in the background',
-          );
-          for (var frame = 0; frame < 6; frame++) {
-            await tester.pump(const Duration(milliseconds: 16));
+          if (readyBeforeSelection) {
+            releaseRpc.complete();
+            await until(() => mediaRequested.isCompleted,
+                'Media preparation must also begin from Home');
+            expect(selectedTab(), 0);
+            releaseMedia.complete();
+            final hiddenPromo = find.byWidgetPredicate(
+                (widget) =>
+                    widget is StudentProfileFeedCard &&
+                    widget.payload.title == _title,
+                skipOffstage: false);
+            await until(() => hiddenPromo.evaluate().isNotEmpty,
+                'Image is prepared on the hidden Profile');
+            expect(selectedTab(), 0);
+            expect(profileSelections, 0);
+            await go('Профиль');
+            expect(selectedTab(), 4);
+            await shot('first-profile-ready');
+            expectFullAuthoredOrder();
+          } else {
+            await go('Профиль');
+            expect(selectedTab(), 4);
+            await until(() => profileScreen.evaluate().isNotEmpty,
+                'Profile header does not wait for a cold feed');
+            expect(find.text(_profileName), findsOneWidget);
+            expect(find.byType(StudentProfileFeedCard), findsNothing,
+                reason:
+                    'No stale legacy or unauthorized expired banner placeholder');
+            await _capture(tester, boundary, '$mode-first-profile-pending');
+            releaseRpc.complete();
+            late final double studyTop;
+            if (onlineExpired) {
+              await until(() => grantCalls > 0,
+                  'Expired bytes require a renewed authorized media grant');
+              studyTop = await expectTextWhileImagePending();
+              releaseGrant.complete();
+              // On iOS disk-ready bytes may be reused after the renewed grant.
+              releaseMedia.complete();
+            } else {
+              await until(() => mediaRequested.isCompleted,
+                  'Authorized placement requests media');
+              studyTop = await expectTextWhileImagePending();
+              await _capture(tester, boundary, '$mode-image-bytes-pending');
+              releaseMedia.complete();
+            }
+            await until(() => promoCard.evaluate().isNotEmpty,
+                'Decoded promo appears on the same open Profile without re-tap');
+            await shot('same-profile-decoded');
+            expectFullAuthoredOrder();
             expect(
-              promoCard,
-              findsNothing,
-              reason: 'A late image does not reflow the open visit',
-            );
-            expect(tester.getRect(study), studyBefore);
+                tester.getTopLeft(find.text('Учёба')).dy, closeTo(studyTop, 1),
+                reason:
+                    'Inserting the first card does not move the rest of Profile when the carousel already has text');
           }
-          await _capture(tester, boundary, '$mode-no-layout-jump');
-          await go('Главная');
-          await go('Профиль');
-          await shot('next-visit');
-        } else if (mismatched || expired) {
+          expect(profileSelections, 1, reason: 'One real selection only');
+          expect(selectedTab(), 4);
+          expect(placementCalls, 1,
+              reason:
+                  'Activation coalesces with the already-running preparation');
+          expect(grantCalls, 1);
+          final diskCopy = await NewsImageDiskCache(
+              memory: NewsImageBytesCache(),
+              rootOverride: () => root).peek(diskKey);
+          expect(diskCopy, orderedEquals(bytes));
+          debugPrint(
+              'IOS_PROFILE_PROMO_PREWARMS_FROM_HOME_AND_SHOWS_WITHOUT_RETAP $mode');
+        } else if (mismatched || offlineExpired) {
           await until(() => hidden.evaluate().isNotEmpty,
               'Valid cached owner profile is ready');
           await go('Профиль');
@@ -634,7 +767,9 @@ void main() {
         );
         debugPrint('IOS_PROFILE_PROMO_FIRST_VISIBLE_OK $mode');
       } finally {
+        barrier.close();
         await tester.pumpWidget(const SizedBox.shrink());
+        if (!releaseGrant.isCompleted) releaseGrant.complete();
         if (!releaseMedia.isCompleted) releaseMedia.complete();
         if (!releaseRpc.isCompleted) releaseRpc.complete();
         active.dispose();
@@ -645,7 +780,7 @@ void main() {
         await NewsImageDiskCache(
           rootOverride: () => root,
         ).invalidatePath(diskKey.path);
-        if (replacement)
+        if (replacement || legacy)
           await NewsImageDiskCache(rootOverride: () => root)
               .invalidatePath(replacementDiskKey.path);
         transport.close();

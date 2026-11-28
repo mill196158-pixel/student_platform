@@ -169,15 +169,17 @@ class _NavigationScreenState extends State<NavigationScreen> {
                               child: ScheduleScreen(
                                   cachedReader: widget.cachedReader,
                                   subscribeRealtime: !_cacheOnly))),
-                      // Warm the local header while Home is visible. The
-                      // profile starts network work only when selected.
+                      // Prepare the saved profile and authorized promotion
+                      // while Home is visible.
                       TickerMode(
                         enabled: _currentIndex == 4,
                         child: _KeepAlive(
                           storageKey: 'tab_profile',
                           child: _cacheOnly
                               ? _cachedTab(context, widget.cachedProfile)
-                              : ProfileScreen(activeListenable: _profileActive),
+                              : ProfileScreen(
+                                  activeListenable: _profileActive,
+                                  onlineBarrier: widget.onlineBarrier),
                         ),
                       ),
                     ],

@@ -15,6 +15,7 @@ import 'package:student_platform/src/core/auth_session.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/core/legacy_user_cache.dart';
+import 'package:student_platform/src/core/online_side_effect_barrier.dart';
 import 'package:student_platform/src/config/supabase_config.dart';
 import 'package:student_platform/src/services/auth_service.dart';
 import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
@@ -36,9 +37,11 @@ class ProfileScreen extends StatefulWidget {
   const ProfileScreen(
       {super.key,
       this.activeListenable,
+      this.onlineBarrier,
       this.cachedReader,
       this.cachedChats,
       this.cachedCapabilities});
+  final OnlineSideEffectBarrier? onlineBarrier;
   final CachedHomeScheduleReader? cachedReader;
   final ProjectChatServerCache? cachedChats;
   final SessionCapabilities? cachedCapabilities;
@@ -79,9 +82,11 @@ class _ProfileScreenState extends State<ProfileScreen>
       const ProfileFeedLoadResult(intentionallyEmpty: true);
   final Set<String> _recordedFeedImpressions = {};
   int _feedLoadGeneration = 0;
-  bool _feedLoadInFlight = false;
+  Future<void>? _feedRefresh;
+  AuthOperationScope? _feedIdentity;
+  DateTime? _preparedWhileHiddenAt;
   bool _placementConfirmed = false;
-  bool? _firstProfileFrameHadFeed;
+  String? _visibleCarouselCardId;
   Future<void>? _localFeed;
   Timer? _feedExpiryTimer;
   final _mediaExpiry = Expando<DateTime>();
@@ -131,31 +136,66 @@ class _ProfileScreenState extends State<ProfileScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _cacheOnly || _boundaryInvalidated) return;
       unawaited(_warmLocalHeader());
+      if (widget.activeListenable?.value == false) unawaited(_refreshFeed());
       _onActiveChanged();
     });
   }
 
-  Future<void> _loadFeed() async {
+  Future<void> _refreshFeed({bool supersede = false}) {
+    final pending = _feedRefresh;
+    final identity = _feedIdentity;
+    if (!supersede && pending != null &&
+        (identity == null || _profileScope?.isCurrent(identity) == true)) {
+      return pending;
+    }
+    final barrier = widget.onlineBarrier;
+    if (barrier?.isOpen == false) return Future.value();
+    final generation = ++_feedLoadGeneration;
+    _feedIdentity = null;
+    // These are fenced reads. A stalled download must not hold the online
+    // barrier open while the app switches to its offline workspace.
+    final request = _loadFeed(generation, barrier);
+    _feedRefresh = request;
+    return request.whenComplete(() {
+      if (identical(_feedRefresh, request)) _feedRefresh = null;
+    });
+  }
+
+  Future<void> _loadFeed(int generation, OnlineSideEffectBarrier? barrier) async {
     final owner = _onlineOwner;
     final ownerGeneration = _onlineProfileGeneration;
     final scope = _profileScope;
-    final identity = scope?.capture();
-    if (owner == null || _feedLoadInFlight) return;
-    final generation = ++_feedLoadGeneration;
-    bool current() =>
-        _isOnlineProfileCurrent(owner, ownerGeneration) &&
+    if (owner == null) return;
+    bool sameBoundary() => _isOnlineProfileCurrent(owner, ownerGeneration) &&
         generation == _feedLoadGeneration &&
+        identical(barrier, widget.onlineBarrier) &&
+        barrier?.isOpen != false;
+    if (scope != null) await scope.ready;
+    if (!sameBoundary()) return;
+    // Let authorized disk media win a normal cold opening, without coupling
+    // the tab or the rest of the header to network work.
+    await _warmLocalFeed().timeout(const Duration(milliseconds: 250),
+        onTimeout: () {});
+    final identity = scope?.capture();
+    bool current() => sameBoundary() &&
         (scope == null || (identity != null && scope.isCurrent(identity)));
     if (!current()) return;
-    _feedLoadInFlight = true;
+    _feedIdentity = identity;
+    var acceptingResponse = true;
     try {
-      final fresh = await _feedService.load(isCurrent: current);
+      final fresh = await _feedService
+          .load(isCurrent: () => current() && acceptingResponse)
+          .timeout(const Duration(seconds: 12), onTimeout: () {
+        acceptingResponse = false;
+        throw TimeoutException('Profile placement refresh');
+      });
       if (!current()) return;
       if (fresh.rpcUnavailable) return;
 
       _placementConfirmed = true;
       if (fresh.cards.isEmpty) {
         _publishFeed(fresh);
+        if (!_wasVisible) _preparedWhileHiddenAt = DateTime.now();
         return;
       }
 
@@ -166,12 +206,6 @@ class _ProfileScreenState extends State<ProfileScreen>
         for (final card in fresh.cards)
           _reuseFeedMedia(card, previous[card.id]),
       ];
-      // If a refresh revokes the last visible image, remove it immediately.
-      // A pending replacement must not move the rest of the profile twice.
-      if (_wasVisible && _visibleFeedCards.isNotEmpty &&
-          readyProfileFeedCards(candidates).isEmpty) {
-        _firstProfileFrameHadFeed = false;
-      }
       void publish() {
         if (current()) {
           _publishFeed(ProfileFeedLoadResult(cards: List.of(candidates)));
@@ -179,13 +213,16 @@ class _ProfileScreenState extends State<ProfileScreen>
       }
 
       publish();
-      _feedLoadInFlight = false;
       await _prepareFeedCards(
         candidates,
         network: true,
         current: current,
         onUpdate: publish,
       );
+      if (current() && !_wasVisible &&
+          readyProfileFeedCards(candidates).length == candidates.length) {
+        _preparedWhileHiddenAt = DateTime.now();
+      }
     } catch (error) {
       if (!current()) return;
       if (ProfileFeedService.isAccessDenied(error)) {
@@ -193,8 +230,6 @@ class _ProfileScreenState extends State<ProfileScreen>
         _publishFeed(const ProfileFeedLoadResult(intentionallyEmpty: true));
       }
       debugPrint('[profile] feed refresh failed: ${error.runtimeType}');
-    } finally {
-      if (generation == _feedLoadGeneration) _feedLoadInFlight = false;
     }
   }
 
@@ -258,7 +293,8 @@ class _ProfileScreenState extends State<ProfileScreen>
         contentVersion: version,
       );
       if (saved == null && network && current()) {
-        await _contentMedia.fetchBytes(id, contentVersion: version);
+        await _contentMedia.fetchBytes(id,
+            contentVersion: version, isCurrent: current);
         if (current()) {
           saved = await _contentMedia.readCachedImage(
             id,
@@ -311,7 +347,6 @@ class _ProfileScreenState extends State<ProfileScreen>
               ? card
               : card.copyWith(clearIconBytes: true),
     ];
-    if (_firstProfileFrameHadFeed == false) return const [];
     return readyProfileFeedCards(cards);
   }
 
@@ -347,9 +382,10 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   void _recordVisibleFeedImpression(ManagedProfileFeedCard card) {
-    if (_cacheOnly || _boundaryInvalidated || !mounted) return;
-    if (!mounted ||
-        !(widget.activeListenable?.value ?? true) ||
+    _visibleCarouselCardId = card.id;
+    if (_cacheOnly || _boundaryInvalidated || !mounted ||
+        widget.onlineBarrier?.isOpen == false) return;
+    if (!(widget.activeListenable?.value ?? true) ||
         ModalRoute.of(context)?.isCurrent == false) return;
     if (_feed.isDemoFallback || _feed.hideFeed || _feed.showLoadError) return;
     if (!_isVisibleFeedCard(card)) return;
@@ -361,7 +397,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   Future<void> _onManagedFeedTap(ManagedProfileFeedCard card) async {
     final owner = _onlineOwner;
     final generation = _onlineProfileGeneration;
-    bool current() => owner != null && _isOnlineProfileCurrent(owner, generation);
+    bool current() => owner != null && _isOnlineProfileCurrent(owner, generation) &&
+        widget.onlineBarrier?.isOpen != false;
     if (!current() || !_isVisibleFeedCard(card)) return;
     if (!card.showDemoBadge && !card.id.startsWith('demo-')) {
       await _feedService.recordEvent(card.id, 'click');
@@ -491,7 +528,12 @@ class _ProfileScreenState extends State<ProfileScreen>
       _stopPolling();
       return;
     }
-    setState(() => _firstProfileFrameHadFeed = null);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_wasVisible) return;
+      final id = _visibleCarouselCardId;
+      final card = _visibleFeedCards.where((card) => card.id == id).firstOrNull;
+      if (card != null) _recordVisibleFeedImpression(card);
+    });
     _startPolling();
     unawaited(_refreshVisibleProfile());
   }
@@ -502,7 +544,11 @@ class _ProfileScreenState extends State<ProfileScreen>
     await _warmLocalHeader();
     if (owner == null || !_isOnlineProfileCurrent(owner, generation) ||
         !_wasVisible) return;
-    await _refreshFromServer();
+    final prepared = _preparedWhileHiddenAt;
+    _preparedWhileHiddenAt = null;
+    await _refreshFromServer(
+        feedPrepared: prepared != null &&
+            DateTime.now().difference(prepared) < const Duration(seconds: 10));
   }
 
   void _onOnlineOwnerChanged() {
@@ -518,11 +564,12 @@ class _ProfileScreenState extends State<ProfileScreen>
     _localHeader = null;
     _localFeed = null;
     _placementConfirmed = false;
-    _firstProfileFrameHadFeed = null;
+    _preparedWhileHiddenAt = null;
+    _visibleCarouselCardId = null;
     _feedExpiryTimer?.cancel();
     _lastPollStartedAt = null;
     _feedLoadGeneration++;
-    _feedLoadInFlight = false;
+    _feedRefresh = null;
     _recordedFeedImpressions.clear();
     _stopPolling();
     setState(() {
@@ -534,6 +581,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     });
     if (owner != null) {
       unawaited(_warmLocalHeader());
+      if (widget.activeListenable?.value == false) unawaited(_refreshFeed());
       if (_wasVisible) {
         _startPolling();
         unawaited(_refreshVisibleProfile());
@@ -842,7 +890,10 @@ class _ProfileScreenState extends State<ProfileScreen>
     await prefs.setString('user', jsonEncode(fresh));
   }
 
-  Future<void> _refreshFromServer() async {
+  Future<void> _refreshFromServer({
+    bool refreshFeedNow = false,
+    bool feedPrepared = false,
+  }) async {
     final owner = _onlineOwner;
     final generation = _onlineProfileGeneration;
     bool current() => owner != null && _isOnlineProfileCurrent(owner, generation);
@@ -852,20 +903,18 @@ class _ProfileScreenState extends State<ProfileScreen>
     try {
       await _ensureSession();
       if (!current()) return;
-      await Future.wait([_refreshHeader(), _pollOnce(), _loadFeed()]);
+      await Future.wait([
+        _refreshHeader(),
+        _pollOnce(),
+        if (!feedPrepared) _refreshFeed(supersede: refreshFeedNow),
+      ]);
     } catch (e) {
       debugPrint('[Profile] refreshFromServer error: $e');
     }
   }
 
-  Future<void> _refreshProfileByRequest() async {
-    final generation = _onlineProfileGeneration;
-    await _refreshFromServer();
-    if (mounted && generation == _onlineProfileGeneration &&
-        _firstProfileFrameHadFeed == false) {
-      setState(() => _firstProfileFrameHadFeed = null);
-    }
-  }
+  Future<void> _refreshProfileByRequest() =>
+      _refreshFromServer(refreshFeedNow: true);
 
   // ===== logout =====
   Future<void> _logout() async {
@@ -882,6 +931,13 @@ class _ProfileScreenState extends State<ProfileScreen>
   @override
   void didUpdateWidget(covariant ProfileScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.onlineBarrier, widget.onlineBarrier) &&
+        !_cacheOnly && !_boundaryInvalidated) {
+      _feedLoadGeneration++;
+      _feedRefresh = null;
+      _preparedWhileHiddenAt = null;
+      unawaited(_refreshFeed());
+    }
     if (identical(oldWidget.cachedReader, widget.cachedReader) &&
         identical(oldWidget.cachedChats, widget.cachedChats) &&
         identical(oldWidget.cachedCapabilities, widget.cachedCapabilities))
@@ -1141,19 +1197,12 @@ class _ProfileScreenState extends State<ProfileScreen>
 
     final u = _profileScope?.logoutFenced != true &&
             _user?['id'] == _uid ? _user : null;
-    final cards = u == null
-        ? const <ManagedProfileFeedCard>[]
-        : _visibleFeedCards;
-    if (u != null && _wasVisible && _firstProfileFrameHadFeed == null) {
-      // An image discovered after this visit's first promo-free frame is
-      // ready for the next visit. Adding a carousel now moves Study and
-      // Reviews underneath someone already using the profile.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _wasVisible && _firstProfileFrameHadFeed == null) {
-          _firstProfileFrameHadFeed = cards.isNotEmpty;
-        }
-      });
-    }
+    final owner = _onlineOwner;
+    final cards = owner != null &&
+            _isOnlineProfileCurrent(owner, _onlineProfileGeneration) &&
+            widget.onlineBarrier?.isOpen != false
+        ? _visibleFeedCards
+        : const <ManagedProfileFeedCard>[];
     final first = (u?['name'] ?? '') as String;
     final last = (u?['surname'] ?? '') as String;
     final uni = (u?['university'] ?? '') as String;

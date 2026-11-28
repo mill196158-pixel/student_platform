@@ -66,7 +66,7 @@ class ContentMediaService {
   final Map<String, int> _assetEpochs = {};
   final Map<String, ContentMediaDownload> _memoryUrls = {};
   final Map<String, Uint8List> _bytesMemory = {};
-  final Map<String, Future<Uint8List?>> _inflightBytes = {};
+  final Map<(String, bool Function()?), Future<Uint8List?>> _inflightBytes = {};
 
   String? _uid() {
     if (_currentUserId != null) return _currentUserId();
@@ -94,6 +94,7 @@ class ContentMediaService {
   Future<ContentMediaDownload?> resolveDownload(
     String assetId, {
     String? contentVersion,
+    bool Function()? isCurrent,
   }) async {
     final id = assetId.trim();
     if (id.isEmpty) return null;
@@ -102,9 +103,10 @@ class ContentMediaService {
     final epoch = _epoch;
     final assetEpoch = _assetEpochs[memKey];
     bool current() =>
-        epoch == _epoch &&
+        isCurrent?.call() != false && epoch == _epoch &&
         _assetEpochs[memKey] == assetEpoch &&
         memKey == cacheKey(id, contentVersion: contentVersion);
+    if (!current()) return null;
     final cached = _memoryUrls[memKey];
     if (cached != null && !cached.shouldRefresh) return cached;
 
@@ -148,7 +150,7 @@ class ContentMediaService {
       await _writePersistedUrl(memKey, download, current);
       return current() ? download : null;
     } on FunctionException catch (e) {
-      if (e.status == 401 || e.status == 403) {
+      if (current() && (e.status == 401 || e.status == 403)) {
         await _clearCapturedKey(memKey);
       }
       return null;
@@ -197,6 +199,7 @@ class ContentMediaService {
   Future<Uint8List?> fetchBytes(
     String assetId, {
     String? contentVersion,
+    bool Function()? isCurrent,
   }) {
     final id = assetId.trim();
     if (id.isEmpty) return Future<Uint8List?>.value(null);
@@ -205,14 +208,17 @@ class ContentMediaService {
     final epoch = _epoch;
     final assetEpoch = _assetEpochs[key];
     bool current() =>
-        epoch == _epoch &&
+        isCurrent?.call() != false && epoch == _epoch &&
         _assetEpochs[key] == assetEpoch &&
         key == cacheKey(id, contentVersion: contentVersion);
-    return _inflightBytes.putIfAbsent(key, () async {
+    final requestKey = (key, isCurrent);
+    if (!current()) return Future.value();
+    return _inflightBytes.putIfAbsent(requestKey, () async {
       try {
         final download = await resolveDownload(
           id,
           contentVersion: contentVersion,
+          isCurrent: current,
         );
         if (download == null || !current()) return null;
         final diskKey = NewsImageCacheKey(
@@ -233,6 +239,7 @@ class ContentMediaService {
         final response = await _http
             .get(Uri.parse(download.signedUrl))
             .timeout(networkTimeout);
+        if (!current()) return null;
         if (response.statusCode == 403 || response.statusCode == 401) {
           await _clearCapturedKey(key);
           return null;
@@ -240,7 +247,6 @@ class ContentMediaService {
         if (response.statusCode != 200) return null;
         final bytes = response.bodyBytes;
         if (bytes.isEmpty) return null;
-        if (!current()) return null;
         _bytesMemory[key] = bytes;
         if (persistBytes) {
           try {
@@ -252,7 +258,7 @@ class ContentMediaService {
         debugPrint('[content_media] download failed type=${e.runtimeType}');
         return null;
       } finally {
-        _inflightBytes.remove(key);
+        _inflightBytes.remove(requestKey);
       }
     });
   }
@@ -300,7 +306,7 @@ class ContentMediaService {
     }
     _memoryUrls.remove(memKey);
     _bytesMemory.remove(memKey);
-    _inflightBytes.remove(memKey);
+    _inflightBytes.removeWhere((key, _) => key.$1 == memKey);
     try {
       final prefs = await _prefs();
       await prefs.remove('${_urlCachePrefix}__$memKey');
