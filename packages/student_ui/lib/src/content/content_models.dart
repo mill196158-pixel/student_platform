@@ -719,6 +719,7 @@ class ManagedProfileFeedCard {
     this.imageBytes,
     this.iconBytes,
     this.imageLoading = false,
+    this.endsAt,
   });
 
   final String id;
@@ -730,6 +731,7 @@ class ManagedProfileFeedCard {
   final Uint8List? imageBytes;
   final Uint8List? iconBytes;
   final bool imageLoading;
+  final DateTime? endsAt;
 
   ManagedProfileFeedCard copyWith({
     String? id,
@@ -754,6 +756,7 @@ class ManagedProfileFeedCard {
       imageBytes: clearImageBytes ? null : (imageBytes ?? this.imageBytes),
       iconBytes: clearIconBytes ? null : (iconBytes ?? this.iconBytes),
       imageLoading: imageLoading ?? this.imageLoading,
+      endsAt: endsAt,
     );
   }
 
@@ -796,6 +799,7 @@ class ManagedProfileFeedCard {
         priority: _readInt(json, const ['priority']) ?? 0,
         payload: payload,
         showDemoBadge: origin == ContentOrigin.demo,
+        endsAt: DateTime.tryParse("\${json['ends_at'] ?? ''}"),
       );
     } catch (_) {
       return null;

@@ -159,23 +159,35 @@ class ContentMediaService {
   }
 
   /// Reads a local copy with a still-valid cached grant. Never requests a URL.
-  Future<Uint8List?> readCachedBytes(String assetId,
-      {String? contentVersion}) async {
+  Future<Uint8List?> readCachedBytes(
+    String assetId, {
+    String? contentVersion,
+  }) async =>
+      (await readCachedImage(assetId, contentVersion: contentVersion))?.bytes;
+
+  Future<({Uint8List bytes, DateTime expiresAt})?> readCachedImage(
+    String assetId, {
+    String? contentVersion,
+  }) async {
     if (assetId.trim().isEmpty || _userScope == 'anon') return null;
     final key = cacheKey(assetId, contentVersion: contentVersion);
     final epoch = _epoch;
     final assetEpoch = _assetEpochs[key];
-    bool current() => epoch == _epoch && assetEpoch == _assetEpochs[key] &&
+    bool current() =>
+        epoch == _epoch &&
+        assetEpoch == _assetEpochs[key] &&
         key == cacheKey(assetId, contentVersion: contentVersion);
     try {
       final grant = _memoryUrls[key] ?? await _readPersistedUrl(key);
       if (!current() || grant == null || grant.isExpired) return null;
       final memory = _bytesMemory[key];
-      if (memory != null) return memory;
+      if (memory != null) return (bytes: memory, expiresAt: grant.expiresAt);
       if (!persistBytes) return null;
-      final bytes = await _disk.peek(NewsImageCacheKey(
-          path: 'content-media/$key', version: 'asset-v1'));
-      return current() && !grant.isExpired ? bytes : null;
+      final bytes = await _disk.peek(
+        NewsImageCacheKey(path: 'content-media/$key', version: 'asset-v1'),
+      );
+      if (bytes == null || !current() || grant.isExpired) return null;
+      return (bytes: bytes, expiresAt: grant.expiresAt);
     } catch (_) {
       return null;
     }

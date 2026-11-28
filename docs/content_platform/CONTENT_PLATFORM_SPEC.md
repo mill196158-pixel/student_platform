@@ -443,8 +443,8 @@ Placement `profile_feed` only by explicit admin choice; **no auto-copy from news
 Locked contracts (Codex plan):
 
 - Feed is a **list**: parse/cache all valid `profile_feed_card_v1` rows in server order; one malformed row must not hide siblings; no per-card N+1.
-- Cache scoped by authenticated user; clear on logout/account switch.
-- Dual-read: missing RPC → labeled demo; successful empty → hide feed (no demo resurrection); hard error → last-good cache or error (never demo-as-live).
+- The mobile cache binds placement metadata to the account and project. Cached images require a valid signed download grant, including in the admitted offline workspace. Legacy metadata is revalidated online before use.
+- Mobile keeps a ready, authorized card during a background refresh. An empty or denied placement response clears it. A missing RPC or transport failure leaves only still-authorized saved cards. A newly prepared carousel can appear on the next visit or after a manual refresh when it would otherwise shift the open profile.
 - Managed `impression` once per visible card + `click` before CTA; never for demo.
 - Admin create/list require `template_key=profile_feed_card_v1` **and** placement `profile_feed` via explicit action only.
 - `image_asset_id` edit disabled until signed asset path; preserve existing ids; no raw paths / broken images.

@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:student_platform/src/config/supabase_config.dart';
 import 'package:student_platform/src/ui/profile/profile_feed_service.dart';
 import 'package:student_ui/student_ui.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -152,6 +154,53 @@ void main() {
     );
     final forB = await serviceB.loadCached();
     expect(forB.isDemoFallback, isTrue);
+  });
+
+  test('a late placement result cannot populate the next account cache',
+      () async {
+    final response = Completer<dynamic>();
+    var owner = 'user-a';
+    final service = ProfileFeedService(
+        rpcClient: _FakeRpc(response: response.future),
+        currentUserId: () => owner);
+    final pending = service.load();
+    owner = 'user-b';
+    response.complete([sampleRow()]);
+    expect((await pending).cards, isEmpty);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getKeys().where((key) =>
+        key.startsWith(ProfileFeedService.keyPrefix)), isEmpty);
+  });
+
+  test('legacy or mismatched profile cache cannot expose a placement', () async {
+    final key = '${ProfileFeedService.keyPrefix}__user-b';
+    SharedPreferences.setMockInitialValues({key: jsonEncode([sampleRow()])});
+    final service = ProfileFeedService(
+        rpcClient: _FakeRpc(), currentUserId: () => 'user-b');
+    expect((await service.loadCached()).cards, isEmpty);
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(key, jsonEncode({
+      'owner': 'user-a',
+      'project': SupabaseConfig.url,
+      'rows': [sampleRow()],
+    }));
+    expect((await service.loadCached()).cards, isEmpty);
+  });
+
+  test('bounded cache survives transport failure and clears on denial',
+      () async {
+    final rpc = _FakeRpc(response: [sampleRow()]);
+    final service = ProfileFeedService(
+        rpcClient: rpc, currentUserId: () => 'user-a');
+    await service.load();
+    rpc.error = TimeoutException('offline');
+    await expectLater(service.load(), throwsA(isA<TimeoutException>()));
+    expect((await service.loadCached()).cards, hasLength(1));
+
+    rpc.error = const PostgrestException(code: '42501', message: 'denied');
+    await expectLater(service.load(), throwsA(isA<PostgrestException>()));
+    expect((await service.loadCached()).cards, isEmpty);
   });
 
   test('clearAll removes profile feed cache keys', () async {
