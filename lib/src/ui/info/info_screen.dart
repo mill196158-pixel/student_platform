@@ -1189,11 +1189,12 @@ class _InfoScreenState extends State<InfoScreen> with WidgetsBindingObserver {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               StudentInfoHeader(
-                subtitle: _sectionSubtitle(_section),
-                sectionIcon: _sectionIcon(_section),
                 onInfoTap: () => _showInfoSheet(context),
+                menu: _InfoSectionMenu(
+                  selected: _section,
+                  onSelected: _selectSection,
+                ),
               ),
-              _InfoSectionSegments(selected: _section, onSelected: _selectSection),
               Expanded(
                 child: _buildBody(snapshot, state),
               ),
@@ -1427,7 +1428,7 @@ class _InfoScreenState extends State<InfoScreen> with WidgetsBindingObserver {
                     icon: Icons.swap_horiz_rounded,
                     title: 'Как переключаться',
                     text:
-                        'Выбери нужный раздел на панели под шапкой «База».',
+                        'Открой меню ⋯ справа от кнопки «Информация» и выбери раздел.',
                   ),
                 ],
               ),
@@ -1538,17 +1539,6 @@ class InfoPlanState {
   }
 }
 
-String _sectionSubtitle(_UsefulSection section) {
-  switch (section) {
-    case _UsefulSection.subjects:
-      return 'Учебный план';
-    case _UsefulSection.help:
-      return 'справочный раздел';
-    case _UsefulSection.jobs:
-      return 'работа и стажировки';
-  }
-}
-
 IconData _sectionIcon(_UsefulSection section) {
   switch (section) {
     case _UsefulSection.subjects:
@@ -1641,66 +1631,36 @@ class _InfoSheetPoint extends StatelessWidget {
   }
 }
 
-class _InfoSectionSegments extends StatelessWidget {
-  const _InfoSectionSegments({required this.selected, required this.onSelected});
+class _InfoSectionMenu extends StatelessWidget {
+  const _InfoSectionMenu({required this.selected, required this.onSelected});
 
   final _UsefulSection selected;
   final ValueChanged<_UsefulSection> onSelected;
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
-      child: SegmentedButton<_UsefulSection>(
-        expandedInsets: EdgeInsets.zero,
-        segments: const [
-          ButtonSegment(
-            value: _UsefulSection.subjects,
-            label: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text('Предметы', maxLines: 1),
+  Widget build(BuildContext context) => StudentSectionMenu<_UsefulSection>(
+        tooltip: 'Разделы базы',
+        onSelected: onSelected,
+        onOpened: () => FocusManager.instance.primaryFocus?.unfocus(),
+        itemBuilder: (context) => [
+          for (final (section, title, subtitle) in const [
+            (_UsefulSection.subjects, 'Предметы', 'Дисциплины по семестрам'),
+            (_UsefulSection.help, 'Справка', 'Инструкции и документы'),
+            (_UsefulSection.jobs, 'Вакансии', 'Работа и стажировки'),
+          ])
+            PopupMenuItem<_UsefulSection>(
+              value: section,
+              height: 58,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: StudentSectionMenuItem(
+                icon: _sectionIcon(section),
+                title: title,
+                subtitle: subtitle,
+                active: section == selected,
+              ),
             ),
-          ),
-          ButtonSegment(
-            value: _UsefulSection.help,
-            label: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text('Справка',
-                  semanticsLabel: 'Справочный раздел', maxLines: 1),
-            ),
-          ),
-          ButtonSegment(
-            value: _UsefulSection.jobs,
-            label: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text('Вакансии', maxLines: 1),
-            ),
-          ),
         ],
-        selected: {selected},
-        onSelectionChanged: (selection) => onSelected(selection.single),
-        showSelectedIcon: false,
-        style: ButtonStyle(
-          minimumSize: const WidgetStatePropertyAll(Size(0, 48)),
-          padding: const WidgetStatePropertyAll(
-            EdgeInsets.symmetric(horizontal: 2, vertical: 8),
-          ),
-          textStyle: WidgetStatePropertyAll(theme.textTheme.labelMedium),
-          side: WidgetStatePropertyAll(BorderSide(color: colors.outlineVariant)),
-          backgroundColor: WidgetStateProperty.resolveWith((states) =>
-              states.contains(WidgetState.selected)
-                  ? colors.primaryContainer
-                  : colors.surface),
-          foregroundColor: WidgetStateProperty.resolveWith((states) =>
-              states.contains(WidgetState.selected)
-                  ? colors.onPrimaryContainer
-                  : colors.onSurface),
-        ),
-      ),
-    );
-  }
+      );
 }
 
 /// Public context strip used by Info tab (exported for focused widget tests).
@@ -1918,6 +1878,9 @@ class _SemesterSubjectsSection extends StatelessWidget {
     final isCurrent = semester != null && semester == currentSemester;
     final title =
         isCurrent ? 'Текущий семестр' : '${semester ?? '-'}-й семестр';
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final compactSort = MediaQuery.sizeOf(context).width < 240 * textScale;
+    final onSort = semesters.isEmpty ? null : () => _showSubjectsSortSheet(context);
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
       decoration: BoxDecoration(
@@ -1929,9 +1892,7 @@ class _SemesterSubjectsSection extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           InkWell(
-            onTap: semesters.isEmpty
-                ? null
-                : () => _showSubjectsSortSheet(context),
+            onTap: onSort,
             borderRadius: BorderRadius.circular(16),
             child: Row(
               children: [
@@ -1974,10 +1935,17 @@ class _SemesterSubjectsSection extends StatelessWidget {
                   ),
                 ),
                 if (semesters.isNotEmpty)
-                  TextButton(
-                    onPressed: () => _showSubjectsSortSheet(context),
-                    child: const Text('Изменить'),
-                  ),
+                  if (compactSort)
+                    IconButton(
+                      tooltip: 'Изменить',
+                      onPressed: onSort,
+                      icon: const Icon(Icons.tune_rounded),
+                    )
+                  else
+                    TextButton(
+                      onPressed: onSort,
+                      child: const Text('Изменить'),
+                    ),
               ],
             ),
           ),
@@ -2981,13 +2949,31 @@ class InfoSubjectCard extends StatelessWidget {
         ? 'Форма контроля уточняется'
         : item.controlForm;
     final accent = _controlAccent(controlText);
+    final titleStyle = theme.textTheme.titleMedium?.copyWith(
+      color: colors.onSurface,
+      fontWeight: FontWeight.w700,
+      height: 1.3,
+    );
+    final title = Text(item.title, style: titleStyle);
+    final icon = Container(
+      width: 40,
+      height: 40,
+      decoration: BoxDecoration(
+        color: colors.primary.withValues(alpha: .10),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Icon(Icons.menu_book_rounded, size: 20, color: colors.primary),
+    );
+    final action = trailing ??
+        Icon(Icons.chevron_right_rounded,
+            size: 20, color: colors.onSurfaceVariant);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
         color: colors.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: colors.outlineVariant.withValues(alpha: .45)),
+          side: BorderSide(color: colors.outlineVariant),
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -2999,40 +2985,37 @@ class InfoSubjectCard extends StatelessWidget {
             }
           },
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Container(
-                      width: 32,
-                      height: 32,
-                      decoration: BoxDecoration(
-                        color: colors.primary.withValues(alpha: .08),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Icon(Icons.menu_book_rounded,
-                          size: 18, color: colors.primary),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        item.title,
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          color: colors.onSurface,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          height: 1.35,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    trailing ??
-                        Icon(Icons.chevron_right_rounded,
-                            size: 20, color: colors.onSurfaceVariant),
-                  ],
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final textSize = MediaQuery.textScalerOf(context)
+                        .scale(titleStyle?.fontSize ?? 16);
+                    if (constraints.maxWidth < textSize * 12) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [icon, action],
+                          ),
+                          const SizedBox(height: 10),
+                          title,
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        icon,
+                        const SizedBox(width: 12),
+                        Expanded(child: title),
+                        const SizedBox(width: 8),
+                        action,
+                      ],
+                    );
+                  },
                 ),
                 if (showMetadata) ...[
                   const SizedBox(height: 12),
@@ -3400,20 +3383,17 @@ class _GuestInfoScreenState extends State<GuestInfoScreen> {
       backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
       body: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         StudentInfoHeader(
-          subtitle: _section == _UsefulSection.subjects
-              ? (widget.group == null ? 'каталог предметов' : 'предметы группы')
-              : _sectionSubtitle(_section),
-          sectionIcon: _sectionIcon(_section),
           onInfoTap: widget.onAccountInfo,
-        ),
-        _InfoSectionSegments(
-          selected: _section,
-          onSelected: (selected) {
-            FocusManager.instance.primaryFocus?.unfocus();
-            PageStorage.maybeOf(context)?.writeState(context, selected,
-                identifier: 'guest_base_section');
-            setState(() => _section = selected);
-          },
+          menu: _InfoSectionMenu(
+            selected: _section,
+            onSelected: (selected) {
+              if (selected == _section) return;
+              FocusManager.instance.primaryFocus?.unfocus();
+              PageStorage.maybeOf(context)?.writeState(context, selected,
+                  identifier: 'guest_base_section');
+              setState(() => _section = selected);
+            },
+          ),
         ),
         Expanded(
             child: RefreshIndicator(

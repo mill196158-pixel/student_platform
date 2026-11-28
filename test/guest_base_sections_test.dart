@@ -4,7 +4,23 @@ import 'package:flutter/material.dart';
 import 'package:student_platform/src/ui/guest/guest_public_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:student_platform/src/ui/info/info_screen.dart';
-import 'package:student_platform/src/ui/shared/student_section_headers.dart';
+
+Finder _baseMenuChoice(String title) => find.ancestor(
+      of: find.text(title).hitTestable(),
+      matching:
+          find.byWidgetPredicate((widget) => widget is PopupMenuItem<dynamic>),
+    );
+
+Future<void> _openBaseMenu(WidgetTester tester) async {
+  await tester.tap(find.byTooltip('Разделы базы').hitTestable());
+  await tester.pumpAndSettle();
+}
+
+Future<void> _selectBaseSection(WidgetTester tester, String title) async {
+  await _openBaseMenu(tester);
+  await tester.tap(_baseMenuChoice(title));
+  await tester.pumpAndSettle();
+}
 
 class PublicCatalogFake extends GuestPublicService {
   final calls = <String>[];
@@ -111,7 +127,7 @@ void main() {
   });
 
   testWidgets(
-      'guest Base uses real three-way selector and info opens account explanation',
+      'guest Base menu switches sections and info opens account explanation',
       (tester) async {
     var accountCalls = 0;
     await tester.pumpWidget(MaterialApp(
@@ -119,27 +135,27 @@ void main() {
             service: PublicCatalogFake(),
             onAccountInfo: () => accountCalls++)));
     await tester.pumpAndSettle();
-    final header =
-        () => tester.widget<StudentInfoHeader>(find.byType(StudentInfoHeader));
-    expect(header().subtitle, 'каталог предметов');
+    expect(find.text('База'), findsOneWidget);
+    expect(find.text('каталог предметов'), findsNothing);
     await tester.tap(find.byTooltip('Информация').hitTestable());
     expect(accountCalls, 1);
     final search = find.byType(EditableText);
     await tester.tap(search);
     await tester.pumpAndSettle();
     expect(tester.widget<EditableText>(search).focusNode.hasFocus, isTrue);
-    for (final label in ['Предметы', 'Справка', 'Вакансии']) {
-      expect(find.text(label).hitTestable(), findsOneWidget);
-    }
     for (final pair in [
-      ('Справка', 'справочный раздел'),
-      ('Вакансии', 'работа и стажировки'),
-      ('Предметы', 'каталог предметов')
+      ('Справка', 'Как заказать справку'),
+      ('Вакансии', 'Опубликованных вакансий пока нет'),
+      ('Предметы', 'Прикладная математика')
     ]) {
-      await tester.tap(find.text(pair.$1));
+      await _openBaseMenu(tester);
+      for (final label in ['Предметы', 'Справка', 'Вакансии']) {
+        expect(_baseMenuChoice(label), findsOneWidget);
+      }
+      await tester.tap(_baseMenuChoice(pair.$1));
       await tester.pumpAndSettle();
-      expect(find.text('Раздел базы'), findsNothing);
-      expect(header().subtitle, pair.$2);
+      expect(_baseMenuChoice(pair.$1), findsNothing);
+      expect(find.text(pair.$2), findsOneWidget);
       expect(tester.widget<EditableText>(search).focusNode.hasFocus, isFalse);
       expect(accountCalls, 1);
     }
@@ -162,17 +178,18 @@ void main() {
               : const SizedBox());
     })));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Справка'));
-    await tester.pumpAndSettle();
+    await _selectBaseSection(tester, 'Справка');
     update(() => showBase = false);
     await tester.pumpAndSettle();
     update(() => showBase = true);
     await tester.pumpAndSettle();
+    expect(find.text('Как заказать справку'), findsOneWidget);
+    await _openBaseMenu(tester);
     expect(
-        tester
-            .widget<StudentInfoHeader>(find.byType(StudentInfoHeader))
-            .subtitle,
-        'справочный раздел');
+        find.descendant(
+            of: _baseMenuChoice('Справка'),
+            matching: find.byIcon(Icons.check_circle_rounded)),
+        findsOneWidget);
     expect(tester.takeException(), isNull);
   });
   testWidgets(
@@ -190,8 +207,7 @@ void main() {
     expect(accountCalls, 0);
     await tester.pageBack();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Справка'));
-    await tester.pumpAndSettle();
+    await _selectBaseSection(tester, 'Справка');
     expect(find.text('Как заказать справку'), findsOneWidget);
     await tester.tap(find.text('Как заказать справку'));
     await tester.pumpAndSettle();
@@ -206,8 +222,7 @@ void main() {
     await tester.enterText(find.byType(TextField), '');
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Вакансии'));
-    await tester.pumpAndSettle();
+    await _selectBaseSection(tester, 'Вакансии');
     expect(find.text('Опубликованных вакансий пока нет'), findsOneWidget);
     expect(service.calls.every((n) => n == 'get_guest_base'), isTrue);
     expect(tester.takeException(), isNull);
@@ -220,8 +235,7 @@ void main() {
         home: GuestInfoScreen(
             service: service, onAccountInfo: () => accountCalls++)));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Вакансии'));
-    await tester.pumpAndSettle();
+    await _selectBaseSection(tester, 'Вакансии');
     await tester.tap(find.text('Инженер-стажёр'));
     await tester.pumpAndSettle();
     expect(find.text('Описание вакансии'), findsWidgets);

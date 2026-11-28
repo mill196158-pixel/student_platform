@@ -564,7 +564,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 20));
 
       expect(find.text('Сложность: 4.0 / 5'), findsOneWidget);
-      expect(find.text('Учебный план'), findsOneWidget);
+      expect(find.text('Учебный план'), findsNothing);
       expect(calls, greaterThanOrEqualTo(2));
     });
 

@@ -5,11 +5,12 @@ import '../schedule/widgets/calendar_icon_button.dart';
 class _SectionHeading extends StatelessWidget {
   const _SectionHeading(
       {required this.title,
-      required this.subtitle,
-      required this.leading,
+      this.subtitle,
+      this.leading,
       this.actions = const []});
-  final String title, subtitle;
-  final Widget leading;
+  final String title;
+  final String? subtitle;
+  final Widget? leading;
   final List<Widget> actions;
   @override
   Widget build(BuildContext context) {
@@ -22,8 +23,10 @@ class _SectionHeading extends StatelessWidget {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
                 child: Row(children: [
-                  leading,
-                  const SizedBox(width: 16),
+                  if (leading != null) ...[
+                    leading!,
+                    const SizedBox(width: 16),
+                  ],
                   Expanded(
                       child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -33,12 +36,16 @@ class _SectionHeading extends StatelessWidget {
                         Text(title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.headlineSmall),
-                        const SizedBox(height: 4),
-                        Text(subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall)
+                            style: subtitle == null
+                                ? theme.textTheme.titleLarge
+                                : theme.textTheme.headlineSmall),
+                        if (subtitle != null) ...[
+                          const SizedBox(height: 4),
+                          Text(subtitle!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall),
+                        ],
                       ])),
                   ...actions
                 ]))));
@@ -46,13 +53,12 @@ class _SectionHeading extends StatelessWidget {
 }
 
 class _SectionIcon extends StatelessWidget {
-  const _SectionIcon(this.icon, {this.size = 44});
+  const _SectionIcon(this.icon);
   final IconData icon;
-  final double size;
   @override
   Widget build(BuildContext context) => Container(
-      width: size,
-      height: size,
+      width: 44,
+      height: 44,
       decoration: BoxDecoration(
           color: Theme.of(context)
               .colorScheme
@@ -64,20 +70,16 @@ class _SectionIcon extends StatelessWidget {
 
 class StudentInfoHeader extends StatelessWidget {
   const StudentInfoHeader({
-    required this.subtitle,
-    this.sectionIcon = Icons.school_outlined,
     required this.onInfoTap,
+    required this.menu,
   });
-  final String subtitle;
-  final IconData sectionIcon;
   final VoidCallback onInfoTap;
+  final Widget menu;
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return _SectionHeading(
       title: 'База',
-      subtitle: subtitle,
-      leading: _SectionIcon(sectionIcon, size: 48),
       actions: [
         SizedBox.square(
           dimension: 48,
@@ -95,6 +97,8 @@ class StudentInfoHeader extends StatelessWidget {
             icon: const Icon(Icons.info_outline_rounded),
           ),
         ),
+        const SizedBox(width: 8),
+        menu,
       ],
     );
   }
@@ -151,78 +155,101 @@ class StudentScheduleMenu extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final primary = theme.colorScheme.primary;
+  Widget build(BuildContext context) => StudentSectionMenu<String>(
+        tooltip: 'Действия с расписанием',
+        onSelected: onSelected,
+        itemBuilder: (ctx) => [
+          PopupMenuItem(
+            value: 'today',
+            height: 58,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: weekMode
+                ? const StudentSectionMenuItem(
+                    icon: Icons.date_range_rounded,
+                    title: 'Текущая неделя',
+                    subtitle: 'Вернуться к этой неделе',
+                  )
+                : const StudentSectionMenuItem(
+                    icon: Icons.today_rounded,
+                    title: 'Сегодня',
+                    subtitle: 'Вернуться к текущему дню',
+                  ),
+          ),
+          const PopupMenuDivider(height: 8),
+          PopupMenuItem(
+            value: 'view_day',
+            height: 58,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: StudentSectionMenuItem(
+              icon: Icons.calendar_view_day_rounded,
+              title: 'По дням',
+              subtitle: 'Подробно, один день',
+              active: !weekMode,
+            ),
+          ),
+          PopupMenuItem(
+            value: 'view_week',
+            height: 58,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: StudentSectionMenuItem(
+              icon: Icons.calendar_view_week_rounded,
+              title: 'По неделям',
+              subtitle: 'Обзор всей недели',
+              active: weekMode,
+            ),
+          ),
+        ],
+      );
+}
 
-    return PopupMenuButton<String>(
-      tooltip: 'Действия с расписанием',
+/// Header menu shared by Schedule and Base so both use the same anchor.
+class StudentSectionMenu<T> extends StatelessWidget {
+  const StudentSectionMenu({
+    super.key,
+    required this.tooltip,
+    required this.onSelected,
+    required this.itemBuilder,
+    this.onOpened,
+  });
+
+  final String tooltip;
+  final ValueChanged<T> onSelected;
+  final PopupMenuItemBuilder<T> itemBuilder;
+  final VoidCallback? onOpened;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return PopupMenuButton<T>(
+      tooltip: tooltip,
       onSelected: onSelected,
+      onOpened: onOpened,
       position: PopupMenuPosition.under,
       offset: const Offset(0, 10),
       constraints: const BoxConstraints(minWidth: 244),
-      itemBuilder: (ctx) => [
-        PopupMenuItem(
-          value: 'today',
-          height: 58,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: weekMode
-              ? const _ScheduleMenuItem(
-                  icon: Icons.date_range_rounded,
-                  title: 'Текущая неделя',
-                  subtitle: 'Вернуться к этой неделе',
-                )
-              : const _ScheduleMenuItem(
-                  icon: Icons.today_rounded,
-                  title: 'Сегодня',
-                  subtitle: 'Вернуться к текущему дню',
-                ),
-        ),
-        const PopupMenuDivider(height: 8),
-        PopupMenuItem(
-          value: 'view_day',
-          height: 58,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: _ScheduleMenuItem(
-            icon: Icons.calendar_view_day_rounded,
-            title: 'По дням',
-            subtitle: 'Подробно, один день',
-            active: !weekMode,
-          ),
-        ),
-        PopupMenuItem(
-          value: 'view_week',
-          height: 58,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: _ScheduleMenuItem(
-            icon: Icons.calendar_view_week_rounded,
-            title: 'По неделям',
-            subtitle: 'Обзор всей недели',
-            active: weekMode,
-          ),
-        ),
-      ],
+      itemBuilder: itemBuilder,
       child: Container(
         width: 48,
         height: 48,
         decoration: BoxDecoration(
-          color: theme.colorScheme.surface,
+          color: colors.surface,
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: primary.withValues(alpha: 0.10)),
+          border: Border.all(color: colors.primary.withValues(alpha: 0.10)),
         ),
-        child: Icon(Icons.more_horiz_rounded, color: primary, size: 26),
+        child: Icon(Icons.more_horiz_rounded, color: colors.primary, size: 26),
       ),
     );
   }
 }
 
-class _ScheduleMenuItem extends StatelessWidget {
+class StudentSectionMenuItem extends StatelessWidget {
   final IconData icon;
   final String title;
   final String subtitle;
   final bool active;
 
-  const _ScheduleMenuItem({
+  const StudentSectionMenuItem({
+    super.key,
     required this.icon,
     required this.title,
     required this.subtitle,
@@ -234,51 +261,54 @@ class _ScheduleMenuItem extends StatelessWidget {
     final theme = Theme.of(context);
     final primary = theme.colorScheme.primary;
 
-    return Row(
-      children: [
-        Container(
-          width: 38,
-          height: 38,
-          decoration: BoxDecoration(
-            color: primary.withValues(alpha: active ? 0.16 : 0.10),
-            borderRadius: BorderRadius.circular(14),
+    return Semantics(
+      selected: active,
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: primary.withValues(alpha: active ? 0.16 : 0.10),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(icon, color: primary, size: 20),
           ),
-          child: Icon(icon, color: primary, size: 20),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: active ? primary : theme.colorScheme.onSurface,
-                  fontWeight: FontWeight.w800,
-                  height: 1.25,
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: active ? primary : theme.colorScheme.onSurface,
+                    fontWeight: FontWeight.w800,
+                    height: 1.25,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                subtitle,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                  height: 1.25,
+                const SizedBox(height: 4),
+                Text(
+                  subtitle,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    height: 1.25,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-        if (active) ...[
-          const SizedBox(width: 8),
-          Icon(Icons.check_circle_rounded, color: primary, size: 20),
+          if (active) ...[
+            const SizedBox(width: 8),
+            Icon(Icons.check_circle_rounded, color: primary, size: 20),
+          ],
         ],
-      ],
+      ),
     );
   }
 }

@@ -113,31 +113,54 @@ void main() {
       ),
     ));
 
-    Future<void> select(String title) async {
-      final segment = find.text(title).hitTestable();
-      expect(segment, findsOneWidget);
-      await tester.tap(segment);
+    final menu = find.byTooltip('Разделы базы').hitTestable();
+    final menuItems =
+        find.byWidgetPredicate((widget) => widget is PopupMenuItem<dynamic>);
+    Finder choice(String title) => find.ancestor(
+          of: find.text(title).hitTestable(),
+          matching: menuItems,
+        );
+
+    Future<void> select(String title, String active) async {
+      final anchorBottom = tester.getRect(menu).bottom;
+      await tester.tap(menu);
       await tester.pump();
-      expect(find.text('Раздел базы'), findsNothing);
+      await tester.pump(const Duration(milliseconds: 350));
+      for (final label in ['Предметы', 'Справка', 'Вакансии']) {
+        final item = choice(label);
+        expect(item, findsOneWidget);
+        expect(
+            find.descendant(
+                of: item, matching: find.byIcon(Icons.check_circle_rounded)),
+            label == active ? findsOneWidget : findsNothing);
+      }
+      expect(tester.getTopLeft(choice('Предметы')).dy,
+          greaterThanOrEqualTo(anchorBottom));
+      await tester.tap(choice(title));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(menuItems, findsNothing);
     }
 
-    await select('Справка');
+    expect(menuItems, findsNothing);
+    expect(find.byWidgetPredicate((widget) => widget is SegmentedButton<dynamic>),
+        findsNothing);
+    await select('Справка', 'Предметы');
     expect(find.text('Справочная информация').hitTestable(), findsOneWidget);
-    await select('Вакансии');
+    await select('Вакансии', 'Справка');
     expect(find.text('Вакансии пока пусты').hitTestable(), findsOneWidget);
-    await select('Предметы');
+    await select('Предметы', 'Вакансии');
     plan.complete(_emptyPlan());
     await tester.pumpAndSettle();
     expect(
         find.text('Предметы учебного плана пока не найдены'), findsOneWidget);
-    final title = tester.getRect(find.text('База'));
-    final subtitle = tester.getRect(find.text('Учебный план'));
+    expect(find.text('База'), findsOneWidget);
+    expect(find.text('Учебный план'), findsNothing);
     final info = find.byTooltip('Информация').hitTestable();
-    expect(subtitle.left, title.left);
-    expect(subtitle.top, closeTo(title.bottom + 4, 1));
-    expect(tester.getCenter(info).dy,
-        closeTo((title.top + subtitle.bottom) / 2, 1));
     expect(tester.getSize(info), const Size(48, 48));
+    expect(tester.getSize(menu), const Size(48, 48));
+    expect(tester.getRect(info).right, lessThanOrEqualTo(tester.getRect(menu).left));
+    expect(tester.getCenter(info).dy, tester.getCenter(menu).dy);
     await tester.tap(info);
     await tester.pumpAndSettle();
     expect(find.text('Что внутри раздела'), findsOneWidget);
