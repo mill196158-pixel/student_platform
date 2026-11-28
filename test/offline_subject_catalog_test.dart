@@ -224,6 +224,12 @@ void main() {
     expect(find.text('Экзамены'), findsOneWidget);
     expect(find.text('Практики'), findsOneWidget);
     expect(find.text('Предметы учебного плана пока не найдены'), findsNothing);
+    await tester.tap(find.text('Справка').hitTestable());
+    await tester.pump();
+    expect(find.text('Этот раздел доступен при подключении к сети.'),
+        findsOneWidget);
+    expect(find.text('Учебный план'), findsOneWidget);
+    expect(find.text('Тестовый экзамен'), findsOneWidget);
     expect(networkCalls, 0);
     await tester.tap(find.text('Тестовый экзамен'));
     await tester.pumpAndSettle();

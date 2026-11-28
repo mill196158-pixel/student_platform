@@ -65,75 +65,77 @@ class StudentInfoHeader extends StatelessWidget {
   const StudentInfoHeader(
       {required this.subtitle,
       this.sectionIcon = Icons.school_outlined,
-      required this.onSectionTap,
       required this.onInfoTap});
   final String subtitle;
   final IconData sectionIcon;
-  final VoidCallback onSectionTap, onInfoTap;
+  final VoidCallback onInfoTap;
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final radius = BorderRadius.circular(18);
+    const infoWidth = 48.0;
+    const infoGap = 4.0;
+    const centerInset = 64.0;
     return Material(
       color: colors.surfaceContainerLow,
       child: SafeArea(
         bottom: false,
         minimum: const EdgeInsets.only(top: 8),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 10, 10),
-          child: Row(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+          child: Stack(
             children: [
-              Expanded(
-                child: Tooltip(
-                  message: 'Выбрать раздел',
-                  child: Material(
+              Positioned.fill(
+                right: infoWidth + infoGap,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
                     color: colors.surface,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: radius,
-                      side: BorderSide(color: colors.outlineVariant),
-                    ),
-                    child: InkWell(
-                      borderRadius: radius,
-                      onTap: onSectionTap,
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(10, 9, 12, 9),
-                        child: Row(
-                          children: [
-                            _SectionIcon(sectionIcon),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text('База', style: theme.textTheme.titleLarge),
-                                  Text(
-                                    subtitle,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: colors.onSurfaceVariant,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Icon(Icons.expand_more_rounded,
-                                color: colors.onSurfaceVariant),
-                          ],
-                        ),
-                      ),
-                    ),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: colors.outlineVariant),
                   ),
                 ),
               ),
-              const SizedBox(width: 4),
-              IconButton(
-                tooltip: 'О разделе',
-                onPressed: onInfoTap,
-                icon: const Icon(Icons.info_outline_rounded),
+              Positioned(
+                left: 10,
+                top: 0,
+                bottom: 0,
+                child: Center(child: _SectionIcon(sectionIcon)),
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                        centerInset, 8, centerInset, 0),
+                    child: Text('База', style: theme.textTheme.titleLarge),
+                  ),
+                  Row(
+                    children: [
+                      const SizedBox(width: centerInset),
+                      Expanded(
+                        child: Text(
+                          subtitle,
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                            height: 1.2,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: centerInset - infoWidth),
+                      SizedBox.square(
+                        dimension: infoWidth,
+                        child: IconButton(
+                          tooltip: 'Информация',
+                          onPressed: onInfoTap,
+                          icon: const Icon(Icons.info_outline_rounded),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ],
           ),

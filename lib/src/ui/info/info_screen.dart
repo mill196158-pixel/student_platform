@@ -1191,16 +1191,9 @@ class _InfoScreenState extends State<InfoScreen> with WidgetsBindingObserver {
               StudentInfoHeader(
                 subtitle: _sectionSubtitle(_section),
                 sectionIcon: _sectionIcon(_section),
-                onSectionTap: _cacheOnly
-                    ? () => ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text(
-                                'Этот раздел доступен при подключении к сети.'),
-                          ),
-                        )
-                    : () => _showSectionSheet(context),
                 onInfoTap: () => _showInfoSheet(context),
               ),
+              _InfoSectionSegments(selected: _section, onSelected: _selectSection),
               Expanded(
                 child: _buildBody(snapshot, state),
               ),
@@ -1371,9 +1364,15 @@ class _InfoScreenState extends State<InfoScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _showSectionSheet(BuildContext context) async {
-    final selected = await _showInfoSectionPicker(context, _section);
-    if (!mounted || selected == null || selected == _section) return;
+  void _selectSection(_UsefulSection selected) {
+    if (selected == _section) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (_cacheOnly) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Этот раздел доступен при подключении к сети.'),
+      ));
+      return;
+    }
     setState(() => _section = selected);
     if (selected == _UsefulSection.help) {
       unawaited(_loadReference());
@@ -1428,7 +1427,7 @@ class _InfoScreenState extends State<InfoScreen> with WidgetsBindingObserver {
                     icon: Icons.swap_horiz_rounded,
                     title: 'Как переключаться',
                     text:
-                        'Нажми на название раздела вверху экрана и выбери нужный блок.',
+                        'Выбери нужный раздел на панели под шапкой «База».',
                   ),
                 ],
               ),
@@ -1542,7 +1541,7 @@ class InfoPlanState {
 String _sectionSubtitle(_UsefulSection section) {
   switch (section) {
     case _UsefulSection.subjects:
-      return 'учебный план';
+      return 'Учебный план';
     case _UsefulSection.help:
       return 'справочный раздел';
     case _UsefulSection.jobs:
@@ -1642,48 +1641,54 @@ class _InfoSheetPoint extends StatelessWidget {
   }
 }
 
-class _SectionChoiceTile extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final bool selected;
-  final VoidCallback onTap;
-  const _SectionChoiceTile(
-      {required this.icon,
-      required this.title,
-      required this.subtitle,
-      required this.selected,
-      required this.onTap});
+class _InfoSectionSegments extends StatelessWidget {
+  const _InfoSectionSegments({required this.selected, required this.onSelected});
+
+  final _UsefulSection selected;
+  final ValueChanged<_UsefulSection> onSelected;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final shape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(16),
-      side: BorderSide(color: selected ? cs.primary : cs.outlineVariant),
-    );
+    final colors = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Material(
-        color: selected ? cs.primaryContainer.withValues(alpha: .45) : cs.surface,
-        shape: shape,
-        clipBehavior: Clip.antiAlias,
-        child: ListTile(
-          selected: selected,
-          selectedColor: cs.onSurface,
-          iconColor: cs.onSurfaceVariant,
-          textColor: cs.onSurface,
-          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          shape: shape,
-          leading: Icon(icon, color: selected ? cs.primary : cs.onSurfaceVariant),
-          title: Text(title, style: theme.textTheme.titleMedium),
-          subtitle: Text(subtitle,
-              style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-          trailing: Icon(
-              selected ? Icons.check_rounded : Icons.chevron_right_rounded,
-              color: selected ? cs.primary : cs.onSurfaceVariant),
-          onTap: onTap,
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: SegmentedButton<_UsefulSection>(
+        expandedInsets: EdgeInsets.zero,
+        segments: const [
+          ButtonSegment(
+            value: _UsefulSection.subjects,
+            label: Text('Предметы', textAlign: TextAlign.center),
+          ),
+          ButtonSegment(
+            value: _UsefulSection.help,
+            label: Text('Справка',
+                semanticsLabel: 'Справочный раздел',
+                textAlign: TextAlign.center),
+          ),
+          ButtonSegment(
+            value: _UsefulSection.jobs,
+            label: Text('Вакансии', textAlign: TextAlign.center),
+          ),
+        ],
+        selected: {selected},
+        onSelectionChanged: (selection) => onSelected(selection.single),
+        showSelectedIcon: false,
+        style: ButtonStyle(
+          minimumSize: const WidgetStatePropertyAll(Size(0, 48)),
+          padding: const WidgetStatePropertyAll(
+            EdgeInsets.symmetric(horizontal: 2, vertical: 8),
+          ),
+          textStyle: WidgetStatePropertyAll(theme.textTheme.labelMedium),
+          side: WidgetStatePropertyAll(BorderSide(color: colors.outlineVariant)),
+          backgroundColor: WidgetStateProperty.resolveWith((states) =>
+              states.contains(WidgetState.selected)
+                  ? colors.primaryContainer
+                  : colors.surface),
+          foregroundColor: WidgetStateProperty.resolveWith((states) =>
+              states.contains(WidgetState.selected)
+                  ? colors.onPrimaryContainer
+                  : colors.onSurface),
         ),
       ),
     );
@@ -3186,80 +3191,6 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
-Future<_UsefulSection?> _showInfoSectionPicker(
-    BuildContext context, _UsefulSection selected) {
-  FocusManager.instance.primaryFocus?.unfocus();
-  return showModalBottomSheet<_UsefulSection>(
-    context: context,
-    backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
-    showDragHandle: true,
-    isScrollControlled: true,
-    constraints: const BoxConstraints(maxWidth: 600),
-    useSafeArea: true,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-    ),
-    builder: (sheetContext) {
-      return SafeArea(
-          top: false,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-                maxHeight: MediaQuery.sizeOf(sheetContext).height * .82),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(left: 8, bottom: 12),
-                    child: Row(children: [
-                      Expanded(
-                          child: Text('Раздел базы',
-                              style: Theme.of(context).textTheme.titleLarge)),
-                      IconButton(
-                          tooltip: 'Закрыть',
-                          onPressed: () => Navigator.of(sheetContext).pop(),
-                          icon: const Icon(Icons.close_rounded)),
-                    ]),
-                  ),
-                  const SizedBox(height: 10),
-                  _SectionChoiceTile(
-                    icon: Icons.school_outlined,
-                    title: 'Предметы',
-                    subtitle: 'Учебный план',
-                    selected: selected == _UsefulSection.subjects,
-                    onTap: () {
-                      Navigator.of(sheetContext).pop(_UsefulSection.subjects);
-                    },
-                  ),
-                  _SectionChoiceTile(
-                    icon: Icons.help_outline_rounded,
-                    title: 'Справочный раздел',
-                    subtitle:
-                        'Инструкции, документы и ответы на учебные вопросы',
-                    selected: selected == _UsefulSection.help,
-                    onTap: () {
-                      Navigator.of(sheetContext).pop(_UsefulSection.help);
-                    },
-                  ),
-                  _SectionChoiceTile(
-                    icon: Icons.work_outline_rounded,
-                    title: 'Вакансии',
-                    subtitle: 'Работа и стажировки',
-                    selected: selected == _UsefulSection.jobs,
-                    onTap: () {
-                      Navigator.of(sheetContext).pop(_UsefulSection.jobs);
-                    },
-                  ),
-                ],
-              ),
-            ),
-          ));
-    },
-  );
-}
-
 /// Public catalogue uses the same cards/header, never personal RPCs or caches.
 class GuestInfoScreen extends StatefulWidget {
   const GuestInfoScreen({
@@ -3466,13 +3397,14 @@ class _GuestInfoScreenState extends State<GuestInfoScreen> {
               : _sectionSubtitle(_section),
           sectionIcon: _sectionIcon(_section),
           onInfoTap: widget.onAccountInfo,
-          onSectionTap: () async {
-            final selected = await _showInfoSectionPicker(context, _section);
-            if (mounted && selected != null) {
-              PageStorage.maybeOf(context)?.writeState(context, selected,
-                  identifier: 'guest_base_section');
-              setState(() => _section = selected);
-            }
+        ),
+        _InfoSectionSegments(
+          selected: _section,
+          onSelected: (selected) {
+            FocusManager.instance.primaryFocus?.unfocus();
+            PageStorage.maybeOf(context)?.writeState(context, selected,
+                identifier: 'guest_base_section');
+            setState(() => _section = selected);
           },
         ),
         Expanded(

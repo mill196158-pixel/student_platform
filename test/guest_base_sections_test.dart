@@ -122,24 +122,23 @@ void main() {
     final header =
         () => tester.widget<StudentInfoHeader>(find.byType(StudentInfoHeader));
     expect(header().subtitle, 'каталог предметов');
-    await tester.tap(find.byTooltip('О разделе').hitTestable());
+    await tester.tap(find.byTooltip('Информация').hitTestable());
     expect(accountCalls, 1);
     final search = find.byType(EditableText);
     await tester.tap(search);
     await tester.pumpAndSettle();
     expect(tester.widget<EditableText>(search).focusNode.hasFocus, isTrue);
+    for (final label in ['Предметы', 'Справка', 'Вакансии']) {
+      expect(find.text(label).hitTestable(), findsOneWidget);
+    }
     for (final pair in [
-      ('Справочный раздел', 'справочный раздел'),
+      ('Справка', 'справочный раздел'),
       ('Вакансии', 'работа и стажировки'),
       ('Предметы', 'каталог предметов')
     ]) {
-      await tester.tap(find.byTooltip('Выбрать раздел').hitTestable());
-      await tester.pumpAndSettle();
-      expect(find.text('Предметы'), findsOneWidget);
-      expect(find.text('Справочный раздел'), findsOneWidget);
-      expect(find.text('Вакансии'), findsOneWidget);
       await tester.tap(find.text(pair.$1));
       await tester.pumpAndSettle();
+      expect(find.text('Раздел базы'), findsNothing);
       expect(header().subtitle, pair.$2);
       expect(tester.widget<EditableText>(search).focusNode.hasFocus, isFalse);
       expect(accountCalls, 1);
@@ -162,11 +161,8 @@ void main() {
                   service: PublicCatalogFake(), onAccountInfo: () {})
               : const SizedBox());
     })));
-    tester
-        .widget<StudentInfoHeader>(find.byType(StudentInfoHeader))
-        .onSectionTap();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Справочный раздел'));
+    await tester.tap(find.text('Справка'));
     await tester.pumpAndSettle();
     update(() => showBase = false);
     await tester.pumpAndSettle();
@@ -194,11 +190,7 @@ void main() {
     expect(accountCalls, 0);
     await tester.pageBack();
     await tester.pumpAndSettle();
-    tester
-        .widget<StudentInfoHeader>(find.byType(StudentInfoHeader))
-        .onSectionTap();
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Справочный раздел'));
+    await tester.tap(find.text('Справка'));
     await tester.pumpAndSettle();
     expect(find.text('Как заказать справку'), findsOneWidget);
     await tester.tap(find.text('Как заказать справку'));
@@ -214,10 +206,6 @@ void main() {
     await tester.enterText(find.byType(TextField), '');
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
-    tester
-        .widget<StudentInfoHeader>(find.byType(StudentInfoHeader))
-        .onSectionTap();
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Вакансии'));
     await tester.pumpAndSettle();
     expect(find.text('Опубликованных вакансий пока нет'), findsOneWidget);
@@ -231,10 +219,6 @@ void main() {
     await tester.pumpWidget(MaterialApp(
         home: GuestInfoScreen(
             service: service, onAccountInfo: () => accountCalls++)));
-    await tester.pumpAndSettle();
-    tester
-        .widget<StudentInfoHeader>(find.byType(StudentInfoHeader))
-        .onSectionTap();
     await tester.pumpAndSettle();
     await tester.tap(find.text('Вакансии'));
     await tester.pumpAndSettle();

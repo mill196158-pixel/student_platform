@@ -113,31 +113,29 @@ void main() {
       ),
     ));
 
-    Future<void> frames() async {
+    Future<void> select(String title) async {
+      final segment = find.text(title).hitTestable();
+      expect(segment, findsOneWidget);
+      await tester.tap(segment);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Раздел базы'), findsNothing);
     }
 
-    Future<void> select(String title, {double side = .5}) async {
-      await tester.tap(find.byTooltip('Выбрать раздел').hitTestable());
-      await frames();
-      final row = find.widgetWithText(ListTile, title).hitTestable();
-      final bounds = tester.getRect(row);
-      await tester
-          .tapAt(Offset(bounds.left + bounds.width * side, bounds.center.dy));
-      await frames();
-    }
-
-    await select('Справочный раздел', side: .14);
+    await select('Справка');
     expect(find.text('Справочная информация').hitTestable(), findsOneWidget);
-    await select('Вакансии', side: .9);
+    await select('Вакансии');
     expect(find.text('Вакансии пока пусты').hitTestable(), findsOneWidget);
     await select('Предметы');
     plan.complete(_emptyPlan());
     await tester.pumpAndSettle();
     expect(
         find.text('Предметы учебного плана пока не найдены'), findsOneWidget);
-    await tester.tap(find.byTooltip('О разделе').hitTestable());
+    final subtitle = find.text('Учебный план');
+    final info = find.byTooltip('Информация').hitTestable();
+    expect(tester.getCenter(subtitle).dx, 195);
+    expect(tester.getCenter(subtitle).dy, tester.getCenter(info).dy);
+    expect(tester.getSize(info), const Size(48, 48));
+    await tester.tap(info);
     await tester.pumpAndSettle();
     expect(find.text('Что внутри раздела'), findsOneWidget);
     expect(tester.takeException(), isNull);

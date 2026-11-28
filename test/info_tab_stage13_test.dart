@@ -564,7 +564,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 20));
 
       expect(find.text('Сложность: 4.0 / 5'), findsOneWidget);
-      expect(find.text('Учебный план'), findsNothing);
+      expect(find.text('Учебный план'), findsOneWidget);
       expect(calls, greaterThanOrEqualTo(2));
     });
 
@@ -582,7 +582,7 @@ void main() {
         ),
       ));
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('О разделе'));
+      await tester.tap(find.byTooltip('Информация'));
       await tester.pumpAndSettle();
       final title = tester.widget<Text>(find.text('Что внутри раздела'));
       expect(title.style?.color, theme.colorScheme.onSurface);
