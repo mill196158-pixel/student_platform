@@ -74,7 +74,7 @@ Future<void> _capture(GlobalKey boundary, String name) async {
   try {
     final png = (await raster.toByteData(format: ui.ImageByteFormat.png))!;
     final docs = await getApplicationDocumentsDirectory();
-    final folder = await Directory('${docs.path}/base-segments-qa').create();
+    final folder = await Directory('${docs.path}/base-compact-qa').create();
     await File('${folder.path}/$name.png').writeAsBytes(
         png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes));
   } finally {
@@ -136,7 +136,7 @@ void main() {
 
   for (final narrow in [false, true]) {
     final mode = narrow ? 'narrow-dark-150pct' : 'standard-light';
-    testWidgets('iOS Base top segments and Schedule reference: $mode',
+    testWidgets('iOS compact Base heading and direct sections: $mode',
         (tester) async {
       SharedPreferences.setMockInitialValues({});
       InfoScreen.debugClearMemoryCache();
@@ -180,12 +180,29 @@ void main() {
                   as Enum)
               .name;
 
-      final subtitle = find.text('Учебный план').hitTestable();
-      expect(tester.getCenter(subtitle).dx, tester.getCenter(header).dx);
-      expect(tester.getCenter(subtitle).dy, tester.getCenter(info).dy);
+      Finder within(Finder parent, String label) =>
+          find.descendant(of: parent, matching: find.text(label));
+      final baseTitle = within(header, 'База');
+      final baseSubtitle = within(header, 'Учебный план');
+      final titleRect = tester.getRect(baseTitle);
+      final subtitleRect = tester.getRect(baseSubtitle);
+      final titleStyle = tester.widget<Text>(baseTitle).style;
+      final subtitleStyle = tester.widget<Text>(baseSubtitle).style;
+      final actionRect = tester.getRect(info);
+      expect(subtitleRect.left, titleRect.left);
+      expect(subtitleRect.top, closeTo(titleRect.bottom + 4, 1));
+      expect(
+        actionRect.center.dy,
+        closeTo((titleRect.top + subtitleRect.bottom) / 2, 1),
+      );
       expect(tester.getSize(info), const Size(48, 48));
+      final topInset = MediaQuery.paddingOf(tester.element(header)).top;
+      expect(
+        tester.getSize(header).height - topInset,
+        lessThanOrEqualTo(narrow ? 96 : 76),
+      );
       final segmentTop = tester.getRect(segments).top;
-      expect(segmentTop, closeTo(tester.getRect(header).bottom, 1));
+      expect(segmentTop, closeTo(tester.getRect(header).bottom + 4, 1));
       for (final label in ['Предметы', 'Справка', 'Вакансии']) {
         final button = segment(label);
         expect(button, findsOneWidget);
@@ -225,8 +242,19 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
       if (!narrow) {
         expect(find.byType(ScheduleScreen).hitTestable(), findsOneWidget);
-        await tester
-            .tap(find.byTooltip('Действия с расписанием').hitTestable());
+        final scheduleHeader = find.byType(StudentScheduleHeader);
+        final scheduleTitle = within(scheduleHeader, 'Расписание');
+        final scheduleSubtitle = within(scheduleHeader, 'Ноябрь 2026');
+        final scheduleMenu =
+            find.byTooltip('Действия с расписанием').hitTestable();
+        expect(tester.widget<Text>(scheduleTitle).style, titleStyle);
+        expect(tester.widget<Text>(scheduleSubtitle).style, subtitleStyle);
+        expect(tester.getTopLeft(scheduleTitle).dx, titleRect.left);
+        expect(tester.getTopLeft(scheduleSubtitle).dx, subtitleRect.left);
+        expect(tester.getRect(scheduleMenu).right, actionRect.right);
+        expect(tester.getSize(scheduleMenu), actionRect.size);
+        await _capture(boundary, '$mode-schedule-header');
+        await tester.tap(scheduleMenu);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
         for (final label in ['Сегодня', 'По дням', 'По неделям']) {
@@ -267,7 +295,7 @@ void main() {
       await _capture(boundary, '$mode-info');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
-      debugPrint('IOS_BASE_TOP_SEGMENTS_SCHEDULE_RETURN_AND_HELP_OK $mode');
+      debugPrint('IOS_BASE_COMPACT_SCHEDULE_STYLE_AND_DIRECT_SECTIONS_OK $mode');
     });
   }
 }

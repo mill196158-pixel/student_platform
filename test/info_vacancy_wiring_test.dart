@@ -130,10 +130,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(
         find.text('Предметы учебного плана пока не найдены'), findsOneWidget);
-    final subtitle = find.text('Учебный план');
+    final title = tester.getRect(find.text('База'));
+    final subtitle = tester.getRect(find.text('Учебный план'));
     final info = find.byTooltip('Информация').hitTestable();
-    expect(tester.getCenter(subtitle).dx, 195);
-    expect(tester.getCenter(subtitle).dy, tester.getCenter(info).dy);
+    expect(subtitle.left, title.left);
+    expect(subtitle.top, closeTo(title.bottom + 4, 1));
+    expect(tester.getCenter(info).dy,
+        closeTo((title.top + subtitle.bottom) / 2, 1));
     expect(tester.getSize(info), const Size(48, 48));
     await tester.tap(info);
     await tester.pumpAndSettle();

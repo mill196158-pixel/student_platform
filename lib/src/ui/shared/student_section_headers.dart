@@ -46,12 +46,13 @@ class _SectionHeading extends StatelessWidget {
 }
 
 class _SectionIcon extends StatelessWidget {
-  const _SectionIcon(this.icon);
+  const _SectionIcon(this.icon, {this.size = 44});
   final IconData icon;
+  final double size;
   @override
   Widget build(BuildContext context) => Container(
-      width: 44,
-      height: 44,
+      width: size,
+      height: size,
       decoration: BoxDecoration(
           color: Theme.of(context)
               .colorScheme
@@ -62,85 +63,39 @@ class _SectionIcon extends StatelessWidget {
 }
 
 class StudentInfoHeader extends StatelessWidget {
-  const StudentInfoHeader(
-      {required this.subtitle,
-      this.sectionIcon = Icons.school_outlined,
-      required this.onInfoTap});
+  const StudentInfoHeader({
+    required this.subtitle,
+    this.sectionIcon = Icons.school_outlined,
+    required this.onInfoTap,
+  });
   final String subtitle;
   final IconData sectionIcon;
   final VoidCallback onInfoTap;
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    const infoWidth = 48.0;
-    const infoGap = 4.0;
-    const centerInset = 64.0;
-    return Material(
-      color: colors.surfaceContainerLow,
-      child: SafeArea(
-        bottom: false,
-        minimum: const EdgeInsets.only(top: 8),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-          child: Stack(
-            children: [
-              Positioned.fill(
-                right: infoWidth + infoGap,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: colors.surface,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: colors.outlineVariant),
-                  ),
-                ),
+    final colors = Theme.of(context).colorScheme;
+    return _SectionHeading(
+      title: 'База',
+      subtitle: subtitle,
+      leading: _SectionIcon(sectionIcon, size: 48),
+      actions: [
+        SizedBox.square(
+          dimension: 48,
+          child: IconButton(
+            tooltip: 'Информация',
+            onPressed: onInfoTap,
+            style: IconButton.styleFrom(
+              backgroundColor: colors.surface,
+              foregroundColor: colors.primary,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
               ),
-              Positioned(
-                left: 10,
-                top: 0,
-                bottom: 0,
-                child: Center(child: _SectionIcon(sectionIcon)),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                        centerInset, 8, centerInset, 0),
-                    child: Text('База', style: theme.textTheme.titleLarge),
-                  ),
-                  Row(
-                    children: [
-                      const SizedBox(width: centerInset),
-                      Expanded(
-                        child: Text(
-                          subtitle,
-                          textAlign: TextAlign.center,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colors.onSurfaceVariant,
-                            height: 1.2,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: centerInset - infoWidth),
-                      SizedBox.square(
-                        dimension: infoWidth,
-                        child: IconButton(
-                          tooltip: 'Информация',
-                          onPressed: onInfoTap,
-                          icon: const Icon(Icons.info_outline_rounded),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ],
+              side: BorderSide(color: colors.primary.withValues(alpha: .10)),
+            ),
+            icon: const Icon(Icons.info_outline_rounded),
           ),
         ),
-      ),
+      ],
     );
   }
 }

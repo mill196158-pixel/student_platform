@@ -1652,7 +1652,7 @@ class _InfoSectionSegments extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
       child: SegmentedButton<_UsefulSection>(
         expandedInsets: EdgeInsets.zero,
         segments: const [
