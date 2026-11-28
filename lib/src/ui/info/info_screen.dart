@@ -1658,17 +1658,25 @@ class _InfoSectionSegments extends StatelessWidget {
         segments: const [
           ButtonSegment(
             value: _UsefulSection.subjects,
-            label: Text('Предметы', textAlign: TextAlign.center),
+            label: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text('Предметы', maxLines: 1),
+            ),
           ),
           ButtonSegment(
             value: _UsefulSection.help,
-            label: Text('Справка',
-                semanticsLabel: 'Справочный раздел',
-                textAlign: TextAlign.center),
+            label: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text('Справка',
+                  semanticsLabel: 'Справочный раздел', maxLines: 1),
+            ),
           ),
           ButtonSegment(
             value: _UsefulSection.jobs,
-            label: Text('Вакансии', textAlign: TextAlign.center),
+            label: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text('Вакансии', maxLines: 1),
+            ),
           ),
         ],
         selected: {selected},

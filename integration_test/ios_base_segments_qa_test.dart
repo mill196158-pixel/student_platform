@@ -190,6 +190,15 @@ void main() {
         final button = segment(label);
         expect(button, findsOneWidget);
         expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
+        final paragraph = tester.renderObject<RenderParagraph>(find.descendant(
+            of: button, matching: find.byType(RichText)));
+        final textLines = paragraph
+            .getBoxesForSelection(
+                TextSelection(baseOffset: 0, extentOffset: label.length))
+            .map((box) => box.top)
+            .toSet();
+        expect(paragraph.didExceedMaxLines, isFalse);
+        expect(textLines, hasLength(1), reason: 'Keep $label on one line');
       }
       expect(selected(), 'subjects');
 
