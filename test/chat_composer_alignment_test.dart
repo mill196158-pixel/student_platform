@@ -197,7 +197,7 @@ void main() {
   });
 
   for (final direct in [false, true]) {
-    testWidgets('${direct ? 'private' : 'group'} composer at 320 px',
+    testWidgets('${direct ? 'private' : 'group'} iOS composer at 320 px',
         (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(320, 640);
@@ -298,10 +298,14 @@ void main() {
                 BorderRadius.circular(24)),
       );
       final send = find.widgetWithIcon(IconButton, Icons.arrow_upward_rounded);
+      final file = find.byTooltip('Прикрепить файл');
+      final gallery = find.byTooltip('Прикрепить изображение');
       List<Rect> row() => [
             tester.getRect(plus),
             tester.getRect(editor),
             tester.getRect(send),
+            tester.getRect(file),
+            tester.getRect(gallery),
           ];
       double hintCenterY() {
         final paragraph = tester.renderObject<RenderParagraph>(hint);
@@ -309,6 +313,36 @@ void main() {
           const TextSelection(baseOffset: 0, extentOffset: 'Сообщение'.length),
         );
         return paragraph.localToGlobal(text.single.toRect().center).dy;
+      }
+
+      RenderEditable getEditable() => tester
+          .state<EditableTextState>(find.byType(EditableText))
+          .renderEditable;
+
+      Rect caretAt(int offset) {
+        final editable = getEditable();
+        return editable
+            .getLocalRectForCaret(TextPosition(offset: offset))
+            .shift(editable.localToGlobal(Offset.zero));
+      }
+
+      void expectSingleLineCaretCentered(String scenario) {
+        expect(focus.hasFocus, isTrue);
+        final editable = getEditable();
+        expect(editable.hasFocus, isTrue);
+        final caret = caretAt(controller.selection.extentOffset);
+        for (final control in [plus, editor, file, gallery, send]) {
+          expect(caret.center.dy, closeTo(tester.getCenter(control).dy, .5),
+              reason: '$scenario: center the actual iOS caret in the oval');
+        }
+        if (controller.text.isNotEmpty) {
+          final line = editable.getBoxesForSelection(TextSelection(
+              baseOffset: 0, extentOffset: controller.text.length));
+          expect(line.map((box) => box.top).toSet(), hasLength(1));
+          final textCenter = editable.localToGlobal(line.first.toRect().center);
+          expect(caret.center.dy, closeTo(textCenter.dy, 1),
+              reason: '$scenario: caret and typed text share a line center');
+        }
       }
 
       await tester.pumpWidget(fixture());
@@ -319,11 +353,17 @@ void main() {
       expect(tester.widget<TextField>(input).decoration?.hintText, 'Сообщение');
       expect(tester.getTopLeft(hint).dx, tester.getTopLeft(nativeHint).dx);
       final normalHint = tester.getSize(hint).width;
-      await tester.tap(find.byTooltip('Прикрепить файл'));
+      await tester.tap(file);
       expect(attachments, 1);
-      expect(find.byTooltip('Прикрепить изображение'), findsOneWidget);
+      expect(gallery, findsOneWidget);
 
       await tester.tap(input);
+      await tester.pumpAndSettle();
+      expectSingleLineCaretCentered('empty field');
+      await tester.enterText(input, 'Текст');
+      await tester.pumpAndSettle();
+      expectSingleLineCaretCentered('one line');
+      controller.clear();
       tester.view.padding = const FakeViewPadding(top: 44);
       tester.view.viewInsets = const FakeViewPadding(bottom: 260);
       await tester.pumpWidget(fixture(scale: 1.6));
@@ -336,21 +376,35 @@ void main() {
       final largeHintParagraph = tester.renderObject<RenderParagraph>(hint);
       final largeHintTruncated = largeHintParagraph.didExceedMaxLines;
       expect(focus.hasFocus, isTrue);
+      expectSingleLineCaretCentered('empty field at 160%');
+      await tester.enterText(input, 'Текст');
+      await tester.pumpAndSettle();
+      expectSingleLineCaretCentered('one line at 160%');
+
+      const wrappedText = 'Раз два три';
+      await tester.enterText(input, wrappedText);
+      await tester.pumpAndSettle();
+      final wrapped = row();
+      final editable = getEditable();
+      final lines = editable
+          .getBoxesForSelection(const TextSelection(
+              baseOffset: 0, extentOffset: wrappedText.length))
+          .map((box) => box.top)
+          .toSet();
+      expect(lines.length, greaterThan(1));
+      expect(wrapped[1].height, greaterThan(48));
+      expect(wrapped.map((control) => control.bottom).toSet(), hasLength(1));
+      expect(caretAt(0).top, greaterThanOrEqualTo(wrapped[1].top));
+      expect(caretAt(wrappedText.length).bottom,
+          lessThanOrEqualTo(wrapped[1].bottom));
 
       await tester.enterText(input, 'Раз\nДва\nТри');
       await tester.pumpAndSettle();
       final multiline = row();
       expect(hint, findsNothing);
-      final editable = tester
-          .state<EditableTextState>(find.byType(EditableText))
-          .renderEditable;
-      final firstCaret = editable
-          .getLocalRectForCaret(const TextPosition(offset: 0))
-          .shift(editable.localToGlobal(Offset.zero));
-      final lastCaret = editable
-          .getLocalRectForCaret(TextPosition(offset: controller.text.length))
-          .shift(editable.localToGlobal(Offset.zero));
-      expect(find.byTooltip('Прикрепить файл').hitTestable(), findsOneWidget);
+      final firstCaret = caretAt(0);
+      final lastCaret = caretAt(controller.text.length);
+      expect(file.hitTestable(), findsOneWidget);
       await tester.tap(send);
       expect(sends, 1);
 
@@ -379,6 +433,6 @@ void main() {
       expect(lastCaret.bottom, lessThanOrEqualTo(multiline[1].bottom));
       expect(largeHint, greaterThanOrEqualTo(normalHint));
       expect(largeHintTruncated, isFalse);
-    });
+    }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
   }
 }

@@ -393,8 +393,9 @@ class _ComposerState extends State<Composer> {
                                           textInputAction: TextInputAction.send,
                                           minLines: 1,
                                           maxLines: 6,
-                                          textAlignVertical:
-                                              TextAlignVertical.center,
+                                          // The non-dense decorator centers one
+                                          // line in its 48-point tap target.
+                                          textAlignVertical: TextAlignVertical.top,
                                           decoration: InputDecoration(
                                             hintText: _messageHint,
                                             // Keep the editable's hint for semantics
@@ -415,7 +416,7 @@ class _ComposerState extends State<Composer> {
                                             errorBorder: InputBorder.none,
                                             focusedErrorBorder:
                                                 InputBorder.none,
-                                            isCollapsed: true,
+                                            isDense: false,
                                             contentPadding:
                                                 const EdgeInsets.symmetric(
                                                     vertical: 4),
