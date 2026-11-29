@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:student_platform/src/data/academic_context_service.dart';
+import 'package:student_platform/src/ui/guest/guest_surface.dart';
 import 'package:student_platform/src/ui/info/info_screen.dart';
+import 'package:student_platform/src/ui/info/my_vacancy_submissions_screen.dart';
 import 'package:student_platform/src/ui/info/propose_vacancy_screen.dart';
 import 'package:student_platform/src/ui/info/reference_service.dart';
 import 'package:student_platform/src/ui/info/vacancy_service.dart';
@@ -379,28 +381,66 @@ void main() {
     expect(find.text('Результаты поиска'), findsOneWidget);
   });
 
-  testWidgets('jobs hero opens propose vacancy screen', (tester) async {
-    final service = VacancyService(
-      rpcClient: _FakeVacancyRpc(
-        error: const PostgrestException(
-          message: 'Could not find the function public.get_my_vacancies',
-          code: 'PGRST202',
+  for (final brightness in Brightness.values) {
+    testWidgets('Base vacancies use product action tiles and keep both routes: '
+        '$brightness', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 640);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await tester.pumpWidget(MaterialApp(
+        theme: ProductTheme.build(brightness: brightness),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(1.6),
+          ),
+          child: child!,
         ),
-      ),
-      currentUserId: () => 'user-a',
-    );
+        home: InfoScreen(
+          vacancyService: VacancyService(
+            rpcClient: _FakeVacancyRpc(response: []),
+            currentUserId: () => 'user-a',
+          ),
+          vacancySubmissionService: _testSubmissionService(),
+          referenceService: _testReferenceService(),
+          debugUserId: 'user-a',
+          planLoader: () async => _emptyPlan(),
+        ),
+      ));
+      await tester.pumpAndSettle();
 
-    await pumpJobsSection(tester, vacancyService: service);
-    await tester.pumpAndSettle();
+      expect(find.text('База'), findsOneWidget);
+      expect(find.byIcon(Icons.auto_stories_outlined), findsOneWidget);
+      expect(find.byTooltip('Информация').hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('Разделы базы').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Вакансии').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Вакансии пока пусты'), findsOneWidget);
 
-    expect(find.text('Предложить'), findsOneWidget);
-    await tester.tap(find.widgetWithText(FilledButton, 'Предложить'));
-    await tester.pumpAndSettle();
+      final propose = find.widgetWithText(GuestActionTile, 'Предложить');
+      final mine = find.widgetWithText(GuestActionTile, 'Мои заявки');
+      expect(propose.hitTestable(), findsOneWidget);
+      expect(mine.hitTestable(), findsOneWidget);
+      expect(tester.getRect(propose).bottom,
+          lessThanOrEqualTo(tester.getRect(mine).top));
+      expect(tester.getSize(propose).height, greaterThanOrEqualTo(48));
+      expect(tester.getSize(mine).height, greaterThanOrEqualTo(48));
+      expect(tester.takeException(), isNull);
 
-    expect(find.text('Название *'), findsOneWidget);
-    expect(
-      find.textContaining('не публикуется сразу'),
-      findsOneWidget,
-    );
-  });
+      await tester.tap(propose);
+      await tester.pumpAndSettle();
+      expect(find.byType(ProposeVacancyScreen), findsOneWidget);
+      expect(find.text('Название *'), findsOneWidget);
+      expect(find.textContaining('не публикуется сразу'), findsOneWidget);
+
+      tester.state<NavigatorState>(find.byType(Navigator)).pop();
+      await tester.pumpAndSettle();
+      await tester.tap(mine.hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.byType(MyVacancySubmissionsScreen), findsOneWidget);
+      expect(find.text('Мои заявки на вакансии'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
 }

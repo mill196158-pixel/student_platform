@@ -80,6 +80,7 @@ class StudentInfoHeader extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     return _SectionHeading(
       title: 'База',
+      leading: const _SectionIcon(Icons.auto_stories_outlined),
       actions: [
         SizedBox.square(
           dimension: 48,

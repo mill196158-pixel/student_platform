@@ -2777,22 +2777,24 @@ class _JobsHeroCard extends StatelessWidget {
             : 'Подработки, стажировки и проектные задачи.',
       ),
       Padding(
-        padding: const EdgeInsets.fromLTRB(4, 0, 4, 16),
-        child: Row(children: [
-          Expanded(
-              child: FilledButton.icon(
-            onPressed: () => _openProposeVacancy(context),
-            icon: const Icon(Icons.add_rounded, size: 18),
-            label: const Text('Предложить'),
-          )),
-          const SizedBox(width: 12),
-          Expanded(
-              child: OutlinedButton.icon(
-            onPressed: () => _openMyVacancySubmissions(context),
-            icon: const Icon(Icons.inbox_outlined, size: 18),
-            label: const Text('Мои заявки'),
-          )),
-        ]),
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GuestActionTile(
+              title: 'Предложить',
+              subtitle: '',
+              icon: Icons.add_rounded,
+              onTap: () => _openProposeVacancy(context),
+            ),
+            GuestActionTile(
+              title: 'Мои заявки',
+              subtitle: '',
+              icon: Icons.inbox_outlined,
+              onTap: () => _openMyVacancySubmissions(context),
+            ),
+          ],
+        ),
       ),
     ]);
   }

@@ -277,7 +277,11 @@ void main() {
       }
       expect(find.byType(SegmentedButton<dynamic>), findsNothing);
       expect(find.descendant(of: header, matching: find.byType(Icon)),
-          findsNWidgets(2));
+          findsNWidgets(3));
+      final baseIcon = find.descendant(
+          of: header, matching: find.byIcon(Icons.auto_stories_outlined));
+      expect(baseIcon, findsOneWidget);
+      expect(tester.getRect(baseIcon).right, lessThan(tester.getRect(title).left));
       final info = find.byTooltip('Информация').hitTestable();
       final menu = popupWithin(header).hitTestable();
       expect(info, findsOneWidget);
