@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -17,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:student_platform/main.dart' as app;
 import 'package:student_platform/src/config/supabase_config.dart';
+import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/qa_no_automatic_writes.dart';
 import 'package:student_platform/src/core/session_capabilities.dart';
 import 'package:student_platform/src/core/session_capabilities_host.dart';
@@ -24,6 +26,10 @@ import 'package:student_platform/src/services/chat_file_access.dart';
 import 'package:student_platform/src/ui/chats/core/cached_chat_attachment.dart';
 import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
 import 'package:student_platform/src/ui/chats/core/cached_chat_composer.dart';
+import 'package:student_platform/src/ui/chats/core/cached_chat_message_bubble.dart';
+import 'package:student_platform/src/ui/chats/core/forward_author_proof_cache.dart';
+import 'package:student_platform/src/ui/chats/core/forward_payload.dart';
+import 'package:student_platform/src/ui/chats/data/chat_archive_api.dart';
 import 'package:student_platform/src/ui/home/home_snapshot_cache.dart';
 import 'package:student_platform/src/ui/info/offline_subject_catalog.dart';
 import 'package:student_platform/src/ui/info/subject_info_screen.dart';
@@ -33,9 +39,15 @@ import 'package:student_platform/src/ui/learning/models/chat_file.dart';
 import 'package:student_platform/src/ui/learning/models/message.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/composer.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_gate.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/forward_group_bubble.dart';
 import 'package:student_platform/src/ui/learning/team_details_screen.dart';
 import 'package:student_platform/src/ui/navigation/navigation_screen.dart';
+import 'package:student_platform/src/ui/profile/cache_diagnostics_screen.dart';
+import 'package:student_platform/src/ui/profile/edit_profile_screen.dart';
 import 'package:student_platform/src/ui/profile/profile_screen.dart';
+import 'package:student_platform/src/ui/schedule/models/lesson.dart';
+import 'package:student_platform/src/ui/schedule/schedule_month_cache.dart';
+import 'package:student_platform/src/ui/schedule/utils/msk_date.dart';
 import 'package:student_ui/student_ui.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -44,7 +56,14 @@ import '../test/support/in_memory_realtime_socket.dart';
 const _project = 'https://offline-qa.example.invalid';
 const _emptyColdStart = bool.fromEnvironment('OFFLINE_EMPTY_COLD_START');
 const _owner = '8ce21252-540d-48bd-a935-734b956756ae';
-const _sessionId = '72f37590-f20b-4efd-8f43-915391c6c23a';
+final _sessionId = _newFixtureSessionId();
+
+String _newFixtureSessionId() {
+  final nonce = DateTime.now().microsecondsSinceEpoch.toRadixString(16);
+  final suffix = nonce.padLeft(12, '0');
+  return '72f37590-f20b-4efd-8f43-${suffix.substring(suffix.length - 12)}';
+}
+
 const _profileName = 'Тестовый студент офлайн';
 const _noNetwork = 'Нет сети. Отправка недоступна.';
 const _readOnly = 'Только чтение. Отправка недоступна.';
@@ -63,6 +82,13 @@ const _secondPdfMessageId = 'qa-pdf-second';
 const _hiddenCardId = 'qa-unsupported-card';
 const _samePdfName = 'Расчёт.pdf';
 const _hiddenCardText = 'Не удалось загрузить карточку';
+const _forwardMessage = 'qa-nested-forward';
+const _forwardSource = 'qa-forward-source-chat';
+const _forwardOriginal = 'qa-verified-outer';
+const _forwardAuthorId = 'qa-verified-author';
+const _forwardName = 'Подтверждённый Автор';
+const _forwardInnerText = 'Текст внутренней пересылки';
+const _forwardMissingText = 'Пересылка с неизвестным автором';
 const _profile = {
   'id': _owner,
   'name': _profileName,
@@ -71,6 +97,100 @@ const _profile = {
   'status': 'Онлайн',
   'must_change_password': false,
 };
+
+String _oldNestedForward() {
+  final originalTime = DateTime.utc(2026, 6, 21, 17, 9);
+  final inner = ForwardPayload(
+    fromChatId: 'qa-nested-forward-source',
+    items: [
+      ForwardItem(
+        messageId: 'qa-inner-message',
+        authorId: 'qa-known-inner-author',
+        authorName: 'Внутренний Автор',
+        at: originalTime,
+        text: _forwardInnerText,
+        files: const [],
+      ),
+    ],
+  );
+  return ForwardPayload(
+    fromChatId: _forwardSource,
+    items: [
+      ForwardItem(
+        messageId: _forwardOriginal,
+        authorId: _forwardAuthorId,
+        authorName: 'Студент',
+        at: originalTime,
+        text: inner.encodeForText(),
+        files: const [],
+      ),
+      ForwardItem(
+        messageId: 'qa-unavailable-original',
+        authorId: 'qa-unavailable-author',
+        authorName: 'Студент',
+        at: originalTime,
+        text: ForwardPayload(
+          fromChatId: 'qa-missing-outer-nested-source',
+          items: [
+            ForwardItem(
+              messageId: 'qa-known-leaf-message',
+              authorId: 'qa-known-leaf-author',
+              authorName: 'Известный Автор',
+              at: originalTime,
+              text: _forwardMissingText,
+              files: const [],
+            ),
+          ],
+        ).encodeForText(),
+        files: const [],
+      ),
+    ],
+  ).encodeForText();
+}
+
+Future<void> _writeFixtureForwardProof(String persistedSession) async {
+  final session = Session.fromJson(jsonDecode(persistedSession))!;
+  final events = StreamController<AuthState>();
+  final scope = AuthSessionScope(
+      currentSession: () => session, authEvents: events.stream);
+  final proofs = ForwardAuthorProofCache();
+  try {
+    events.add(AuthState(AuthChangeEvent.initialSession, session));
+    await scope.ready;
+    await proofs.initialize();
+    for (final (chat, message, author, name) in [
+      (_forwardSource, _forwardOriginal, _forwardAuthorId, _forwardName),
+      (
+        'qa-nested-forward-source',
+        'qa-inner-message',
+        'qa-known-inner-author',
+        'Внутренний Автор'
+      ),
+      (
+        'qa-missing-outer-nested-source',
+        'qa-known-leaf-message',
+        'qa-known-leaf-author',
+        'Известный Автор'
+      ),
+    ]) {
+      final key = ForwardAuthorProofCache.sourceKey(
+        scope: scope,
+        owner: scope.capture()!,
+        project: _project,
+        chatId: chat,
+        messageId: message,
+        authorId: author,
+      )!;
+      final check = proofs.beginCheck(key);
+      await proofs.remember(key, name, check);
+      proofs.endCheck(key, check);
+    }
+  } finally {
+    proofs.dispose();
+    scope.dispose();
+    await events.close();
+  }
+}
 
 UsefulSubject _subject(String id, String title, String team, String chat) =>
     UsefulSubject.fromRpcMap({
@@ -227,8 +347,12 @@ void main() {
     final requestPaths = <String>[];
     final sentPaths = <String>[];
     var healthy = false, isMember = true;
+    var liveProfile = _profile;
     var policyReads = 0, memberReads = 0;
+    String? hideProofKey;
+    var sourceFencedAtHideRpc = false;
     final now = DateTime.now().toUtc();
+    final oldForward = _oldNestedForward();
     final liveSummary = {
       'chat_id': _chat,
       'chat_type': 'team_main',
@@ -242,6 +366,10 @@ void main() {
         throw StateError('A non-fixture HTTP origin was requested');
       }
       requestPaths.add(path);
+      if (path == '/rest/v1/rpc/hide_personal_chat_for_me') {
+        final proofs = ForwardAuthorProofCache.instance;
+        sourceFencedAtHideRpc = proofs.isDenied(hideProofKey);
+      }
       if (path.contains('/send_') ||
           request.method == 'PATCH' ||
           request.method == 'DELETE' ||
@@ -260,12 +388,18 @@ void main() {
           request.url.queryParameters['select'] == 'team_id,user_id') {
         memberReads++;
       }
+      if (path == '/rest/v1/messages' &&
+          request.url.queryParameters['id'] == 'eq.$_forwardOriginal') {
+        // The first frame must use the saved proof while the source read fails.
+        throw const SocketException(
+            'Synthetic original unavailable temporarily');
+      }
       final wantsSingleRow = request.headers['accept']
               ?.contains('application/vnd.pgrst.object+json') ==
           true;
       final payload = switch (path) {
         '/auth/v1/token' => jsonDecode(raw),
-        '/rest/v1/users' || '/rest/v1/rpc/get_my_profile' => [_profile],
+        '/rest/v1/users' || '/rest/v1/rpc/get_my_profile' => [liveProfile],
         '/rest/v1/rpc/get_my_chat_summaries' => [liveSummary],
         '/rest/v1/chats' when wantsSingleRow => {'id': _chat, ...liveSummary},
         '/rest/v1/chats' => [
@@ -286,6 +420,18 @@ void main() {
               'created_at': now.toIso8601String(),
               'has_more': false,
             },
+            {
+              'id': _forwardMessage,
+              'chat_id': _chat,
+              'author_id': _owner,
+              'author_name': _profileName,
+              'text': oldForward,
+              'type': 'text',
+              'attachments': <Object>[],
+              'created_at':
+                  now.add(const Duration(seconds: 1)).toIso8601String(),
+              'has_more': false,
+            },
           ],
         _ => [],
       };
@@ -293,6 +439,8 @@ void main() {
           request: request, headers: {'content-type': 'application/json'});
     });
     SharedPreferences.setMockInitialValues({'sb-offline-qa-auth-token': raw});
+    // A separate cache instance writes the proof before the app initializes.
+    if (!_emptyColdStart) await _writeFixtureForwardProof(raw);
     final temp = await getTemporaryDirectory();
     final database = await temp.createTemp('offline-ios-qa-');
     addTearDown(() => database.delete(recursive: true));
@@ -328,6 +476,32 @@ void main() {
         ),
         isTrue,
       );
+      final schedule = ScheduleMonthCache(scope, _project);
+      final today = MskDate.today();
+      final months = {
+        DateTime(today.year, today.month - 1),
+        DateTime(today.year, today.month),
+        DateTime(today.year, today.month + 1),
+      };
+      for (final month in months) {
+        final attempt = schedule.begin(month)!;
+        final lessons = month.month == today.month && month.year == today.year
+            ? [
+                Lesson(
+                  id: 'qa-cached-lesson',
+                  date: today,
+                  week: 1,
+                  day: 'ПН',
+                  pairNum: 1,
+                  start: const TimeOfDay(hour: 9, minute: 0),
+                  end: const TimeOfDay(hour: 10, minute: 30),
+                  subjectRaw: 'Сохранённое занятие',
+                ),
+              ]
+            : <Lesson>[];
+        expect(await schedule.write(attempt, lessons), isTrue);
+        schedule.finishForeground(attempt);
+      }
       final catalog = OfflineSubjectCatalog(cache);
       final ticket = (await catalog.begin(isCurrent: currentOwner))!;
       expect(
@@ -412,6 +586,15 @@ void main() {
                 text: _message,
                 at: now,
               ),
+              Message(
+                id: _forwardMessage,
+                chatId: _chat,
+                authorId: _owner,
+                authorLogin: 'fixture',
+                authorName: _profileName,
+                text: oldForward,
+                at: now.add(const Duration(seconds: 1)),
+              ),
             ],
             hasMore: false),
         isTrue,
@@ -486,6 +669,26 @@ void main() {
           'offline policy mounts the cached workspace');
       expect(tester.widget<NavigationScreen>(shell).cachedReader, isNotNull);
       final nav = find.byType(StudentBottomNav);
+      if (!_emptyColdStart) {
+        final home = find.byType(StudentHomeView);
+        await until(() => home.hitTestable().evaluate().isNotEmpty,
+            'saved Home is visible from the normal cold start');
+        expect(
+            find.textContaining('новости и объявления могут быть недоступны'),
+            findsNothing);
+        expect(find.textContaining(_profileName), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 350));
+        await _capture(boundary, 'offline-home-without-banner');
+
+        await tap(find.descendant(of: nav, matching: find.text('Расписание')),
+            'opens saved Schedule from student navigation');
+        const warning =
+            'Сохранённое расписание. Данные могут быть неактуальны.';
+        await until(
+            () => find.text(warning).hitTestable().evaluate().isNotEmpty,
+            'saved Schedule still explains that its data may be outdated');
+        await _capture(boundary, 'offline-schedule-staleness-warning');
+      }
       await tap(find.descendant(of: nav, matching: find.text('Профиль')),
           'Profile opens through student navigation');
       final profile = find.byType(ProfileScreen);
@@ -524,6 +727,39 @@ void main() {
           findsNothing,
           reason: 'Cached legacy status cannot claim a live connection');
       await _capture(boundary, 'offline-profile');
+
+      final diagnostics = find.byType(CacheDiagnosticsScreen);
+      final appData = find.text('Данные приложения');
+      Future<void> checkDiagnostics() async {
+        await until(() => diagnostics.evaluate().isNotEmpty,
+            'opens app data while offline');
+        expect(appData.hitTestable(), findsOneWidget);
+        final header = find.descendant(
+          of: diagnostics,
+          matching: find.byType(AppBar),
+        );
+        expect(find.descendant(of: header, matching: appData), findsOneWidget);
+        await tap(
+            find.text('Очистить кэш'), 'cache cleanup has an entry point');
+        expect(find.text('Очистить кэш?'), findsOneWidget);
+        await tap(find.text('Отмена'), 'cancels cleanup without deleting data');
+      }
+
+      await tap(find.descendant(of: profile, matching: appData),
+          'opens App Data from offline Profile');
+      await checkDiagnostics();
+      await _capture(boundary, 'offline-app-data-single-title');
+      await back(diagnostics);
+
+      await tap(find.byTooltip('Редактировать'),
+          'opens read-only profile settings while offline');
+      final settings = find.byType(EditProfileScreen);
+      await tap(find.descendant(of: settings, matching: appData),
+          'opens App Data from read-only profile settings');
+      await checkDiagnostics();
+      await back(diagnostics);
+      await back(settings);
+      debugPrint('IOS_OFFLINE_HOME_AND_APP_DATA_OK');
 
       final detail = find.byType(SavedSubjectInfoScreen);
       final team = find.byType(TeamDetailsScreen);
@@ -587,7 +823,33 @@ void main() {
         _secondPdfMessageId,
         _hiddenCardId,
         'qa-message',
+        _forwardMessage,
       ]);
+      final cachedForward = find.byWidgetPredicate((widget) =>
+          widget is CachedChatMessageBubble &&
+          widget.message.id == _forwardMessage);
+      Finder inCachedForward(Finder matching) =>
+          find.descendant(of: cachedForward, matching: matching);
+      await until(() => cachedForward.evaluate().isNotEmpty,
+          'the saved nested forward reaches the ordinary cached team route');
+      expect(
+        inCachedForward(find.textContaining(_forwardName, findRichText: true)),
+        findsWidgets,
+      );
+      expect(inCachedForward(find.text('ПА')), findsOneWidget);
+      expect(
+        inCachedForward(
+            find.textContaining(_forwardInnerText, findRichText: true)),
+        findsWidgets,
+      );
+      expect(
+        inCachedForward(find.textContaining('Студент', findRichText: true)),
+        findsNothing,
+      );
+      expect(inCachedForward(find.byIcon(Icons.person_outline_rounded)),
+          findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 350));
+      await _capture(boundary, 'offline-nested-forward-author');
       final mediaRows = find.byType(CachedChatAttachment);
       final photo = find.byWidgetPredicate((widget) =>
           widget is CachedChatAttachment &&
@@ -614,9 +876,24 @@ void main() {
           unorderedEquals([_firstPdfMessageId, _secondPdfMessageId]));
       expect(find.text(_hiddenCardText, findRichText: true), findsNothing);
       debugPrint('IOS_OFFLINE_HISTORY_MEDIA_PDF_DEDUP_HIDDEN_CARD_OK');
-      await until(
-          () => find.text('Черновик: $_savedDraft').evaluate().isNotEmpty,
-          'cached composer preserves the authorized draft');
+      final savedDraftPreview = find.descendant(
+        of: cachedComposer,
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is Composer &&
+              widget.isPreview &&
+              widget.previewText == _savedDraft,
+        ),
+      );
+      final savedDraftText = find.descendant(
+          of: savedDraftPreview, matching: find.text(_savedDraft));
+      await until(() => savedDraftText.evaluate().isNotEmpty,
+          'cached composer draws the authorized draft inside its preview');
+      expect(
+        find.descendant(
+            of: cachedComposer, matching: find.byType(EditableText)),
+        findsNothing,
+      );
       expect(requestPaths.skip(offlineRequestCount),
           everyElement('/auth/v1/health'));
       await _capture(boundary, 'offline-saved-history-and-draft');
@@ -634,6 +911,21 @@ void main() {
           'reconnect authorizes and reinstates the same live team chat');
       await until(() => marker.evaluate().isNotEmpty,
           'the reconnected team draws a confirmed message');
+      final liveForward = find.byWidgetPredicate((widget) =>
+          widget is ForwardGroupBubble && widget.message.id == _forwardMessage);
+      Finder inLiveForward(Finder matching) =>
+          find.descendant(of: liveForward, matching: matching);
+      await until(() => liveForward.evaluate().isNotEmpty,
+          'the same nested forward is rendered in the live team chat');
+      expect(inLiveForward(find.textContaining(_forwardName)), findsOneWidget);
+      expect(inLiveForward(find.text('ПА')), findsOneWidget);
+      expect(inLiveForward(find.text(_forwardInnerText)), findsOneWidget);
+      expect(inLiveForward(find.byIcon(Icons.person_outline_rounded)),
+          findsOneWidget);
+      expect(inLiveForward(find.textContaining('Студент')), findsNothing);
+      await tester.pump(const Duration(milliseconds: 350));
+      await _capture(boundary, 'live-nested-forward-author-and-neutral-icon');
+      debugPrint('IOS_NESTED_FORWARD_VERIFIED_AND_NEUTRAL_OK');
       await until(() => liveComposer.evaluate().isNotEmpty,
           'confirmed membership enables the live composer');
       final teamBeforeLoss = tester.element(team);
@@ -645,6 +937,53 @@ void main() {
       expect(policyReads, greaterThan(0));
       expect(
           tester.widget<Composer>(liveComposer).controller.text, _savedDraft);
+
+      Finder composerChild(Finder child) =>
+          find.descendant(of: liveComposer, matching: child);
+
+      Rect caretAt(int offset) {
+        final editable = tester
+            .state<EditableTextState>(composerChild(find.byType(EditableText)))
+            .renderEditable;
+        expect(editable.hasFocus, isTrue);
+        return editable
+            .getLocalRectForCaret(TextPosition(offset: offset))
+            .shift(editable.localToGlobal(Offset.zero));
+      }
+
+      final inputOval = find.ancestor(
+        of: input,
+        matching: find.byWidgetPredicate((widget) =>
+            widget is DecoratedBox &&
+            widget.decoration is BoxDecoration &&
+            (widget.decoration as BoxDecoration).borderRadius ==
+                BorderRadius.circular(24)),
+      );
+      final plus = find.ancestor(
+        of: composerChild(find.byIcon(Icons.add)),
+        matching: find.byType(InkWell),
+      );
+
+      Future<void> checkComposerLine(String text) async {
+        await tester.enterText(input, text);
+        await tester.pump(const Duration(milliseconds: 250));
+        final caret = caretAt(text.length);
+        for (final control in [
+          inputOval,
+          plus,
+          composerChild(find.byTooltip('Прикрепить файл')),
+          composerChild(find.byTooltip('Прикрепить изображение')),
+          composerChild(
+              find.widgetWithIcon(IconButton, Icons.arrow_upward_rounded)),
+        ]) {
+          expect(caret.center.dy, closeTo(tester.getCenter(control).dy, 1));
+        }
+      }
+
+      await checkComposerLine('');
+      await _capture(boundary, 'live-empty-composer-caret');
+      await checkComposerLine('Текст');
+      debugPrint('IOS_FOCUSED_CHAT_COMPOSER_CARET_CENTER_OK');
       await tester.enterText(input, _liveDraft);
       FocusManager.instance.primaryFocus?.unfocus();
       await tester.pump(const Duration(milliseconds: 550));
@@ -690,8 +1029,7 @@ void main() {
       expect(offlineStatus, findsNothing);
       expect(input.hitTestable(), findsNothing);
       expect(marker, findsOneWidget);
-      expect(
-          tester.getSize(liveGate).height,
+      expect(tester.getSize(liveGate).height,
           closeTo(Composer.restingHeightOf(tester.element(liveGate)), .5));
       expect(sentPaths, isEmpty);
       await _capture(boundary, 'online-read-only-after-recovery');
@@ -715,13 +1053,28 @@ void main() {
 
       expectSameProfile();
       await _capture(boundary, 'profile-online-before-outage');
+      final homeTab = find.descendant(of: nav, matching: find.text('Главная'));
+      final profileTab =
+          find.descendant(of: nav, matching: find.text('Профиль'));
+      await tap(homeTab, 'leaves Profile for Home');
+      await tester.tap(profileTab);
+      await tester.pump();
+      expect(connectionLabel('Онлайн'), findsOneWidget);
+
+      await tap(homeTab, 'leaves Profile before an outage');
+      final beforeOutage = requestPaths.length;
       healthy = false;
-      await until(() => connectionLabel('Офлайн').evaluate().isNotEmpty,
-          'the visible Profile reports connection loss',
+      await until(
+          () => requestPaths.skip(beforeOutage).contains('/auth/v1/health'),
+          'connection is checked while Profile is hidden',
           deadline: const Duration(seconds: 12));
+      await tester.pump();
+      await tester.tap(profileTab);
+      await tester.pump();
+      expect(connectionLabel('Офлайн'), findsOneWidget);
       expect(connectionLabel('Онлайн'), findsNothing);
       expectSameProfile();
-      await _capture(boundary, 'profile-offline-without-reopen');
+      await _capture(boundary, 'profile-offline-first-frame-on-tab-return');
       healthy = true;
       await until(() => connectionLabel('Онлайн').evaluate().isNotEmpty,
           'the same visible Profile reports recovery',
@@ -730,6 +1083,43 @@ void main() {
       expectSameProfile();
       expect(sentPaths, isEmpty);
       await _capture(boundary, 'profile-recovered-without-reopen');
+
+      liveProfile = {..._profile, 'status': 'Занят'};
+      await tap(
+          find.byTooltip('Обновить'), 'loads the owner’s selected status');
+      await until(() => connectionLabel('Занят').evaluate().isNotEmpty,
+          'selected status replaces the connection pill');
+      expect(connectionLabel('Занят'), findsOneWidget);
+      expect(connectionLabel('Онлайн'), findsNothing);
+      expect(connectionLabel('Офлайн'), findsNothing);
+      expectSameProfile();
+      await _capture(boundary, 'profile-one-selected-status');
+      debugPrint('IOS_PROFILE_SINGLE_STATUS_AND_TAB_REENTRY_OK');
+
+      final proofs = ForwardAuthorProofCache.instance;
+      final hideOwner = scope.capture()!;
+      hideProofKey = ForwardAuthorProofCache.sourceKey(
+        scope: scope,
+        owner: hideOwner,
+        project: _project,
+        chatId: _forwardSource,
+        messageId: _forwardOriginal,
+        authorId: _forwardAuthorId,
+      );
+      expect(proofs.peek(hideProofKey), _forwardName);
+      ProjectChatServerCache.qaInstance = null;
+      try {
+        await ChatArchiveApi.hidePersonalChatForMe(
+          chatId: _forwardSource,
+          scope: scope,
+          owner: hideOwner,
+        );
+      } finally {
+        ProjectChatServerCache.qaInstance = cache;
+      }
+      expect(sourceFencedAtHideRpc, isTrue);
+      expect(proofs.peek(hideProofKey), isNull);
+      debugPrint('IOS_FORWARD_SOURCE_FENCE_WITHOUT_SQLITE_OK');
       expect(tester.takeException(), isNull);
       debugPrint('IOS_OFFLINE_TEAM_ROUTE_HISTORY_DRAFT_RECOVERY_PERMISSION_OK');
     } finally {
