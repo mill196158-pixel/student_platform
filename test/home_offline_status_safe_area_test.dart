@@ -4,7 +4,8 @@ import 'package:student_platform/src/ui/home/cached_home_schedule_reader.dart';
 import 'package:student_platform/src/ui/home/home_screen.dart';
 import 'package:student_platform/src/ui/home/models/home_dashboard_data.dart';
 
-import 'home_promo_loading_test.dart' show Dashboard, Promo, Media, Notifications;
+import 'home_promo_loading_test.dart'
+    show Dashboard, Promo, Media, Notifications;
 
 class _Reader implements CachedHomeScheduleReader {
   @override
@@ -23,7 +24,9 @@ class _Reader implements CachedHomeScheduleReader {
 }
 
 void main() {
-  testWidgets('offline status is below Android top system inset', (tester) async {
+  testWidgets(
+      'cached Home header respects the top system inset without a banner',
+      (tester) async {
     const topInset = 32.0;
     await tester.pumpWidget(MaterialApp(
       home: MediaQuery(
@@ -43,9 +46,10 @@ void main() {
     ));
     await tester.pump();
     await tester.pump();
-    final status = find.textContaining('Без сети');
-    expect(status, findsOneWidget);
-    expect(tester.getTopLeft(status).dy, greaterThanOrEqualTo(topInset));
+    expect(find.textContaining('Без сети'), findsNothing);
+    final header = find.textContaining('Offline');
+    expect(header, findsOneWidget);
+    expect(tester.getTopLeft(header).dy, greaterThanOrEqualTo(topInset));
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

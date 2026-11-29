@@ -950,24 +950,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     return Column(
       children: [
-        if (widget.cachedReader != null)
-          SafeArea(
-            bottom: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Text('Без сети · новости и объявления могут быть недоступны',
-                  style: Theme.of(context).textTheme.bodySmall),
-            ),
-          ),
         if (_error != null)
           TextButton(
               onPressed: _load,
               child: const Text('Не всё удалось обновить. Повторить')),
         Expanded(
-          child: MediaQuery.removePadding(
-            context: context,
-            removeTop: widget.cachedReader != null,
-            child: NotificationListener<ScrollNotification>(
+          child: NotificationListener<ScrollNotification>(
             onNotification: (_) {
               _queuePromoImpressions();
               return false;
@@ -1021,7 +1009,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   : () => _onHomePromoDismiss(_promo.card!),
               hiddenAssignmentIds: _hiddenDoneAssignmentIds,
               markingDoneAssignmentIds: _markingDoneAssignmentIds,
-            ),
             ),
           ),
         ),

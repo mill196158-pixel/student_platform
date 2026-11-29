@@ -99,7 +99,9 @@ void main() {
     expect(find.byType(StudentHomeView), findsOneWidget);
     expect(find.textContaining('Офлайн имя'), findsOneWidget);
     expect(find.textContaining('новости и объявления могут быть недоступны'),
-        findsOneWidget);
+        findsNothing);
+    expect(find.text('Сохранённое расписание'), findsWidgets);
+    expect(find.text('Сохранённые задания'), findsWidgets);
     expect(dashboard.calls, 0);
     expect(promo.calls, 0);
     expect(notifications.calls, 0);
