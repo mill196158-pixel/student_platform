@@ -93,6 +93,26 @@ void main() {
     expect(find.textContaining('Автор: Студент'), findsOneWidget);
   });
 
+  testWidgets('cached nested forward omits only the generated author', (tester) async {
+    final at = DateTime.utc(2026);
+    final inner = ForwardPayload(fromChatId: 'source', items: [
+      ForwardItem(messageId: 'inner', authorId: 'author', authorName: 'Студент',
+          at: at, text: 'Студент', files: const []),
+    ]);
+    final outer = ForwardPayload(fromChatId: 'wrapper', items: [
+      ForwardItem(messageId: 'outer', authorId: 'sender', authorName: 'Отправитель',
+          at: at, text: inner.encodeForText(), files: const []),
+    ]);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: CachedChatMessageBubble(
+      message: Message(id: 'copy', chatId: 'destination', authorId: 'sender',
+          authorLogin: '', authorName: 'Отправитель', at: at, text: outer.encodeForText()),
+      service: _Service(), showAuthor: false,
+    ))));
+    expect(find.textContaining('Пересланные сообщения\nСтудент'), findsOneWidget);
+    expect(find.textContaining('Студент:'), findsNothing);
+    expect(find.textContaining('имя не подтверждено'), findsNothing);
+  });
+
   testWidgets('nested forward opens only exact, nondeleted canonical references', (tester) async {
     final at = DateTime.utc(2026, 1, 2);
     final file = ChatFile(id: 'file-id', chatId: 'chat', messageId: 'outer',

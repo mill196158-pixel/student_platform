@@ -90,6 +90,10 @@ class ForwardItem {
 }
 
 class ForwardPayload {
+  /// Legacy payloads wrote this literal when no author name was known.
+  static bool hasLegacyAuthorFallback(String name) =>
+      name.trim().toLowerCase() == 'студент';
+
   final String fromChatId;
   final String? caption;
   final List<ForwardItem> items;

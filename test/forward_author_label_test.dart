@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
+import 'package:student_platform/src/core/session_capabilities.dart';
+import 'package:student_platform/src/core/session_capabilities_host.dart';
 import 'package:student_platform/src/ui/learning/models/message.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/forward_author_label.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -18,6 +20,7 @@ Message source(
       authorId: author,
       authorLogin: '',
       authorName: 'Real name',
+      authorNameVerified: true,
       text: '',
       at: DateTime.utc(2026),
     );
@@ -41,7 +44,7 @@ void main() {
                 debugLoader: ({required chatId, required messageId}) async =>
                     source(),
                 builder: (_, name) => Text(name)))));
-    expect(find.text('Студент'), findsOneWidget);
+    expect(find.text('Студент'), findsNothing);
     events.add(AuthState(AuthChangeEvent.initialSession, current));
     await tester.pumpAndSettle();
     expect(find.text('Real name'), findsOneWidget);
@@ -69,7 +72,7 @@ void main() {
                     pending.future,
                 builder: (_, name) => Text(name)))));
     await tester.pump();
-    expect(find.text('Студент'), findsOneWidget);
+    expect(find.text('Студент'), findsNothing);
     pending.complete(source());
     await tester.pumpAndSettle();
     expect(find.text('Real name'), findsOneWidget);
@@ -77,7 +80,7 @@ void main() {
     await events.close();
   });
 
-  for (final mismatch in ['chat', 'message', 'author', 'denied']) {
+  for (final mismatch in ['chat', 'message', 'author', 'unverified', 'denied']) {
     testWidgets(
         'does not reveal author for mismatched or unreadable original: $mismatch',
         (tester) async {
@@ -100,11 +103,12 @@ void main() {
                     return source(
                         chat: mismatch == 'chat' ? 'other' : 'source',
                         id: mismatch == 'message' ? 'other' : 'message',
-                        author: mismatch == 'author' ? 'other' : 'author');
+                        author: mismatch == 'author' ? 'other' : 'author')
+                        .copyWith(authorNameVerified: mismatch != 'unverified');
                   },
                   builder: (_, name) => Text(name)))));
       await tester.pumpAndSettle();
-      expect(find.text('Студент'), findsOneWidget);
+      expect(find.text('Студент'), findsNothing);
       expect(find.text('Real name'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       await events.close();
@@ -139,8 +143,57 @@ void main() {
     await tester.pump();
     first.complete(source());
     await tester.pumpAndSettle();
-    expect(find.text('Студент'), findsOneWidget);
+    expect(find.text('Студент'), findsNothing);
     expect(find.text('Real name'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await events.close();
+  });
+  testWidgets('cache-only never requests a name or accepts a late online result',
+      (tester) async {
+    final events = StreamController<AuthState>.broadcast(sync: true);
+    final owner = fakeSession('owner');
+    final scope = AuthSessionScope(
+        currentSession: () => owner, authEvents: events.stream);
+    events.add(AuthState(AuthChangeEvent.initialSession, owner));
+    final pending = Completer<Message?>();
+    var calls = 0;
+    late SessionCapabilities capabilities;
+    await tester.pumpWidget(MaterialApp(
+      home: AuthSessionScopeHost(
+        createScope: () => scope,
+        child: SessionCapabilitiesHost(
+          child: Builder(builder: (context) {
+            capabilities = SessionCapabilitiesHost.maybeOf(context)!;
+            return ForwardAuthorLabel(
+              originalChatId: 'source',
+              messageId: 'message',
+              authorId: 'author',
+              storedName: 'Студент',
+              debugLoader: ({required chatId, required messageId}) {
+                calls++;
+                return pending.future;
+              },
+              builder: (_, name) => Text(name),
+            );
+          }),
+        ),
+      ),
+    ));
+    bool grant(SessionCapabilityMode mode) => capabilities.grant(
+        mode, capabilities.beginAuthorization(scope.capture()!)!);
+    expect(grant(SessionCapabilityMode.cacheOnly), isTrue);
+    await tester.pump();
+    expect(calls, 0);
+    expect(find.text('Студент'), findsNothing);
+    expect(grant(SessionCapabilityMode.online), isTrue);
+    await tester.pump();
+    expect(calls, 1);
+    expect(grant(SessionCapabilityMode.cacheOnly), isTrue);
+    pending.complete(source());
+    await tester.pumpAndSettle();
+    expect(calls, 1);
+    expect(find.text('Real name'), findsNothing);
+    expect(find.text('Студент'), findsNothing);
     await tester.pumpWidget(const SizedBox());
     await events.close();
   });

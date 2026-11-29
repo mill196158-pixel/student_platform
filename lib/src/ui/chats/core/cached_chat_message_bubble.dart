@@ -49,6 +49,7 @@ class CachedChatMessageBubble extends StatelessWidget {
       final verified = names[key];
       if (verified?.isCurrent == true) return verified!.name.trim();
       final value = saved.trim();
+      if (ForwardPayload.hasLegacyAuthorFallback(value)) return '';
       return authorResolver != null && value.isNotEmpty
           ? '$value (автор не подтверждён)' : value;
     }

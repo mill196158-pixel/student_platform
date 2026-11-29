@@ -279,7 +279,9 @@ void main() {
     }
     expect(find.byType(AppFileCard), findsNWidgets(2));
     expect(find.textContaining('Настоящий автор: Студент'), findsOneWidget);
-    expect(find.textContaining('Студент (автор не подтверждён): Студент'), findsOneWidget);
+    expect(find.textContaining('Студент (автор не подтверждён):'), findsNothing);
+    expect(find.textContaining('\nСтудент'), findsWidgets,
+        reason: 'Suppress only the generated author; preserve the message text');
     expect(offlineRequests, 0);
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: CachedChatMessageBubble(
       message: message, service: service, showAuthor: false,

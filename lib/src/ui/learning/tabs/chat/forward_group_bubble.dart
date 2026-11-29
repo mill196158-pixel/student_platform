@@ -266,6 +266,7 @@ class _ForwardItem extends StatelessWidget {
     final srcId = (map['id'] ?? '').toString();
     final authorId = (map['aid'] ?? '').toString();
     final author = (map['a'] ?? '').toString();
+    final recoveringLegacyAuthor = ForwardPayload.hasLegacyAuthorFallback(author);
     final ava = (map['ava'] ?? '').toString();
     final timeStr = (map['t'] ?? '').toString();
     final atIso = (map['at'] ?? '').toString();
@@ -310,10 +311,14 @@ class _ForwardItem extends StatelessWidget {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          pretty.isEmpty
-                              ? resolvedAuthor
-                              : '$resolvedAuthor • $pretty',
-                          maxLines: 3,
+                          resolvedAuthor.isEmpty
+                              ? (pretty.isEmpty ? '\u00a0' : pretty)
+                              : pretty.isEmpty
+                                  ? resolvedAuthor
+                                  : '$resolvedAuthor • $pretty',
+                          // A delayed legacy name must not move the nested
+                          // text, attachment, or the next message.
+                          maxLines: recoveringLegacyAuthor ? 1 : 3,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                               fontSize: 12,

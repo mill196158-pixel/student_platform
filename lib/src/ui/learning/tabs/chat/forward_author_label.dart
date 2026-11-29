@@ -4,6 +4,9 @@ import 'package:flutter/widgets.dart';
 
 import '../../../../core/auth_session_scope.dart';
 import '../../../../core/auth_session_scope_host.dart';
+import '../../../../core/session_capabilities.dart';
+import '../../../../core/session_capabilities_host.dart';
+import '../../../chats/core/forward_payload.dart';
 import '../../../chats/data/dm_api.dart';
 import '../../models/message.dart';
 
@@ -38,6 +41,8 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
   static final _waiting = <Completer<void>>[];
   AuthSessionScope? _scope;
   AuthOperationScope? _owner;
+  SessionCapabilities? _capabilities;
+  int? _capabilityRevision;
   int _revision = 0;
   String? _resolved;
 
@@ -65,9 +70,16 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
     super.didChangeDependencies();
     final scope = AuthSessionScopeHost.maybeOf(context);
     final owner = scope?.capture();
-    if (identical(scope, _scope) && owner == _owner && _revision != 0) return;
+    final capabilities = SessionCapabilitiesHost.maybeOf(context);
+    if (identical(scope, _scope) &&
+        owner == _owner &&
+        identical(capabilities, _capabilities) &&
+        capabilities?.revision == _capabilityRevision &&
+        _revision != 0) return;
     _scope = scope;
     _owner = owner;
+    _capabilities = capabilities;
+    _capabilityRevision = capabilities?.revision;
     _resolved = null;
     _start();
   }
@@ -90,7 +102,10 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
     final chatId = widget.originalChatId.trim();
     final messageId = widget.messageId.trim();
     final authorId = widget.authorId.trim();
-    if (widget.storedName.trim().toLowerCase() != 'студент' ||
+    final capabilities = _capabilities;
+    if (!ForwardPayload.hasLegacyAuthorFallback(widget.storedName) ||
+        (capabilities != null &&
+            capabilities.mode != SessionCapabilityMode.online) ||
         scope == null ||
         chatId.isEmpty ||
         messageId.isEmpty ||
@@ -111,8 +126,14 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
       if (!sameWidget()) return;
       final owner = scope.capture();
       if (owner == null) return;
+      final permit = capabilities?.capture(SessionCapability.networkRead);
+      if (capabilities != null && permit == null) return;
       _owner = owner;
-      bool current() => sameWidget() && scope.isCurrent(owner);
+      bool current() =>
+          sameWidget() &&
+          scope.isCurrent(owner) &&
+          (capabilities == null ||
+              capabilities.ownsFor(permit!, owner, SessionCapability.networkRead));
       if (!await _acquire()) return;
       try {
         if (!current()) return;
@@ -125,10 +146,12 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
             message.id != messageId ||
             message.authorId != authorId) return;
         final name = message.authorName.trim();
-        if (name.isEmpty || name.toLowerCase() == 'студент') return;
+        if (message.authorNameVerified != true ||
+            name.isEmpty ||
+            ForwardPayload.hasLegacyAuthorFallback(name)) return;
         setState(() => _resolved = name);
       } catch (_) {
-        // Preserve the signed payload label if offline or no longer authorized.
+        // No display name is available if the exact source cannot be read.
       } finally {
         _release();
       }
@@ -145,7 +168,9 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
   Widget build(BuildContext context) {
     final current =
         _scope != null && _owner != null && _scope!.isCurrent(_owner!);
-    return widget.builder(context,
-        current ? (_resolved ?? widget.storedName) : widget.storedName);
+    final fallback = ForwardPayload.hasLegacyAuthorFallback(widget.storedName)
+        ? ''
+        : widget.storedName;
+    return widget.builder(context, current ? (_resolved ?? fallback) : fallback);
   }
 }
