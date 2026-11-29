@@ -197,4 +197,65 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await events.close();
   });
+  testWidgets(
+      'verified name survives airplane and reconnect only for its original session',
+      (tester) async {
+    final events = StreamController<AuthState>.broadcast(sync: true);
+    var owner = fakeSession('owner');
+    final scope = AuthSessionScope(
+        currentSession: () => owner, authEvents: events.stream);
+    events.add(AuthState(AuthChangeEvent.initialSession, owner));
+    late SessionCapabilities capabilities;
+    var calls = 0;
+    final widget = MaterialApp(
+      home: AuthSessionScopeHost(
+        createScope: () => scope,
+        child: SessionCapabilitiesHost(
+          child: Builder(builder: (context) {
+            capabilities = SessionCapabilitiesHost.maybeOf(context)!;
+            return ForwardAuthorLabel(
+              originalChatId: 'source',
+              messageId: 'message',
+              authorId: 'author',
+              storedName: 'Студент',
+              debugLoader: ({required chatId, required messageId}) async {
+                calls++;
+                return calls == 1 ? source() : null;
+              },
+              builder: (_, name) => Text(name),
+            );
+          }),
+        ),
+      ),
+    );
+    await tester.pumpWidget(widget);
+    bool grant(SessionCapabilityMode mode) => capabilities.grant(
+        mode, capabilities.beginAuthorization(scope.capture()!)!);
+    expect(grant(SessionCapabilityMode.online), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('Real name'), findsOneWidget);
+    final airplane = capabilities.beginAuthorization(scope.capture()!)!;
+    await tester.pump(); // Temporary blocked frame before cache-only.
+    expect(find.text('Real name'), findsOneWidget);
+    expect(capabilities.grant(SessionCapabilityMode.cacheOnly, airplane),
+        isTrue);
+    await tester.pump();
+    expect(find.text('Real name'), findsOneWidget);
+    expect(grant(SessionCapabilityMode.online), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('Real name'), findsOneWidget);
+    expect(calls, 1);
+
+    owner = fakeSession('different-owner');
+    events.add(AuthState(AuthChangeEvent.signedIn, owner));
+    await tester.pump();
+    expect(find.text('Real name'), findsNothing);
+    expect(find.text('Студент'), findsNothing);
+    expect(grant(SessionCapabilityMode.online), isTrue);
+    await tester.pumpAndSettle();
+    expect(calls, 2);
+    expect(find.text('Real name'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await events.close();
+  });
 }

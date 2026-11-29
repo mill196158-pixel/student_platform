@@ -76,11 +76,13 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
         identical(capabilities, _capabilities) &&
         capabilities?.revision == _capabilityRevision &&
         _revision != 0) return;
+    // A transport change revokes in-flight reads, not an already verified
+    // label held by this exact mounted source and still-current owner.
+    if (!identical(scope, _scope) || owner != _owner) _resolved = null;
     _scope = scope;
     _owner = owner;
     _capabilities = capabilities;
     _capabilityRevision = capabilities?.revision;
-    _resolved = null;
     _start();
   }
 
@@ -103,7 +105,8 @@ class _ForwardAuthorLabelState extends State<ForwardAuthorLabel> {
     final messageId = widget.messageId.trim();
     final authorId = widget.authorId.trim();
     final capabilities = _capabilities;
-    if (!ForwardPayload.hasLegacyAuthorFallback(widget.storedName) ||
+    if (_resolved != null ||
+        !ForwardPayload.hasLegacyAuthorFallback(widget.storedName) ||
         (capabilities != null &&
             capabilities.mode != SessionCapabilityMode.online) ||
         scope == null ||
