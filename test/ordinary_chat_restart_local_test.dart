@@ -23,7 +23,9 @@ import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/core/offline_policy_grant.dart';
 import 'package:student_platform/src/core/session_capabilities.dart';
 import 'package:student_platform/src/themes/themes.dart';
+import 'package:student_platform/src/ui/chats/core/cached_chat_composer.dart';
 import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_gate.dart';
 import 'package:student_platform/src/ui/info/info_screen.dart';
 import 'package:student_platform/src/ui/learning/team_details_screen.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat_tab.dart';
@@ -283,37 +285,43 @@ void main() {
     await wait(find.byType(TeamDetailsScreen));
     if (ids['drafts'] == true) {
       Future<void> checkDraft(String id, String value) async {
-        final editable = find.descendant(
-            of: find.byType(TeamDetailsScreen),
-            matching: find.byType(EditableText));
-        await wait(editable);
-        if (!offline) {
-          await tester.enterText(editable.first, value);
-          for (var n = 0; n < 100; n++) {
-            await tester.runAsync(
-                () => Future<void>.delayed(const Duration(milliseconds: 35)));
-            await tester.pump(const Duration(milliseconds: 35));
-            final draft = await tester.runAsync(() => AccountDraftStore().read(
-                'http://127.0.0.1:55321',
-                auth.currentUser!.id,
-                id,
-                () => true));
-            if (draft?['text'] == value) return;
-          }
-          fail('Draft was not saved through the ordinary composer');
-        } else {
-          for (var n = 0;
-              n < 60 &&
-                  tester.widget<EditableText>(editable.first).controller.text !=
-                      value;
-              n++) {
-            await tester.runAsync(
-                () => Future<void>.delayed(const Duration(milliseconds: 30)));
-            await tester.pump(const Duration(milliseconds: 35));
-          }
-          expect(tester.widget<EditableText>(editable.first).controller.text,
+        final screen = find.byType(TeamDetailsScreen);
+        final editable =
+            find.descendant(of: screen, matching: find.byType(EditableText));
+        if (offline) {
+          final cachedComposer = find.descendant(
+              of: screen, matching: find.byType(CachedChatComposer));
+          final preview = find.descendant(
+              of: cachedComposer, matching: find.textContaining(value));
+          await wait(preview);
+          expect(preview.hitTestable(), findsOneWidget);
+          expect(tester.widget<CachedChatComposer>(cachedComposer).draftText,
               value);
+          final gate = tester.widget<ChatComposerGate>(find.descendant(
+              of: cachedComposer, matching: find.byType(ChatComposerGate)));
+          expect(gate.child, isNull);
+          expect(
+              gate.status,
+              anyOf(ChatComposerGate.offlineStatus,
+                  ChatComposerGate.offlineReadOnlyStatus));
+          expect(editable, findsNothing);
+          final saved = await tester.runAsync(() => AccountDraftStore().read(
+              'http://127.0.0.1:55321', auth.currentUser!.id, id, () => true));
+          expect(saved?['text'], value);
+          return;
         }
+
+        await wait(editable);
+        await tester.enterText(editable.first, value);
+        for (var n = 0; n < 100; n++) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 35)));
+          await tester.pump(const Duration(milliseconds: 35));
+          final draft = await tester.runAsync(() => AccountDraftStore().read(
+              'http://127.0.0.1:55321', auth.currentUser!.id, id, () => true));
+          if (draft?['text'] == value) return;
+        }
+        fail('Draft was not saved through the ordinary composer');
       }
 
       await checkDraft(ids['team'] as String, 'My primary draft');
