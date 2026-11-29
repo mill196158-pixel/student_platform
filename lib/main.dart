@@ -39,6 +39,7 @@ import 'src/config/supabase_config.dart';
 import 'src/core/session_keeper.dart';
 import 'src/core/auth_session_scope_host.dart';
 import 'src/core/auth_session_scope.dart';
+import 'src/core/app_connection_status.dart';
 import 'src/core/pinned_media_host.dart';
 import 'src/core/pinned_media_switch.dart';
 import 'src/core/pinned_media_status_host.dart';
@@ -909,7 +910,12 @@ class StudentPlatformApp extends StatelessWidget {
                                             child: routes);
                                       }
                                       final shell = _sqlitePolicyQa ? routes : InAppToastHost(child: routes);
-                                      return pinnedMediaRuntimeEnabled() ? PinnedMediaStatusHost(child: shell) : shell;
+                                      return AppConnectionStatusHost(
+                                        probe: _ordinaryHistoryOnlineProbe,
+                                        child: pinnedMediaRuntimeEnabled()
+                                            ? PinnedMediaStatusHost(child: shell)
+                                            : shell,
+                                      );
                                     },
 
                                     // Локализация

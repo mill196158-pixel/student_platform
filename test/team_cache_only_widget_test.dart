@@ -9,9 +9,11 @@ import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/offline_policy_grant.dart';
 import 'package:student_platform/src/core/session_capabilities.dart';
 import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
+import 'package:student_platform/src/ui/chats/core/cached_chat_composer.dart';
 import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
 import 'package:student_platform/src/ui/learning/models/message.dart';
 import 'package:student_platform/src/ui/learning/models/team.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/composer.dart';
 import 'package:student_platform/src/ui/learning/team_details_screen.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -142,7 +144,12 @@ void main() {
     expect(find.text('Карточка недоступна'), findsNothing);
     expect(find.text('Секретный заголовок'), findsNothing);
     expect(tester.widget<ProfileAvatar>(find.byType(ProfileAvatar).first).imageUrl, '');
-    expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+    expect(find.text('Нет сети. Отправка недоступна.'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.textContaining('сохранённый черновик'), findsNothing);
+    final footer = find.byType(CachedChatComposer);
+    expect(tester.getSize(footer).height,
+        Composer.restingHeightOf(tester.element(footer)));
     expect((await SharedPreferences.getInstance()).getString('global_draft_texts'),
         '{"chat":"сохранённый черновик"}');
     expect((await SharedPreferences.getInstance()).getString('global_draft_files'), savedFiles);

@@ -11,6 +11,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import 'package:student_ui/student_ui.dart';
 
+import 'package:student_platform/src/core/app_connection_status.dart';
 import 'package:student_platform/src/core/auth_session.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
@@ -99,6 +100,8 @@ class _ProfileScreenState extends State<ProfileScreen>
   // ----- polling -----
   Timer? _pollTimer;
   static const Duration _pollEvery = Duration(seconds: 20);
+  AppConnectionStatus? _connection;
+  bool _watchingConnection = false;
   bool _pollInFlight = false;
   bool _repollPending = false;
   DateTime? _lastPollStartedAt;
@@ -447,8 +450,14 @@ class _ProfileScreenState extends State<ProfileScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_cacheOnly || _boundaryInvalidated) return;
+    final connection = AppConnectionStatusHost.maybeOf(context);
+    if (!identical(connection, _connection)) {
+      _stopWatchingConnection();
+      _connection = connection;
+    }
     _profileScope = AuthSessionScopeHost.maybeOf(context);
     _onOnlineOwnerChanged();
+    _startWatchingConnection();
     final route = ModalRoute.of(context);
     if (route is PageRoute) {
       routeObserver.subscribe(this, route);
@@ -697,6 +706,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   void _startPolling() {
     final owner = _onlineOwner;
     if (owner == null || !_isOnlineProfileCurrent(owner, _onlineProfileGeneration)) return;
+    _startWatchingConnection();
     if (_pollTimer != null) return; // уже запущен
     _pollTimer = Timer.periodic(_pollEvery, (_) {
       debugPrint('${_ts()} [Profile] tick');
@@ -706,8 +716,50 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   void _stopPolling() {
+    _stopWatchingConnection();
     _pollTimer?.cancel();
     _pollTimer = null;
+  }
+
+  void _startWatchingConnection() {
+    final owner = _onlineOwner;
+    final connection = _connection;
+    if (_watchingConnection ||
+        connection == null ||
+        !_wasVisible ||
+        owner == null ||
+        !_isOnlineProfileCurrent(owner, _onlineProfileGeneration)) return;
+    _watchingConnection = true;
+    connection.addListener(_onConnectionChanged);
+  }
+
+  void _stopWatchingConnection() {
+    if (!_watchingConnection) return;
+    _watchingConnection = false;
+    _connection?.removeListener(_onConnectionChanged);
+  }
+
+  void _onConnectionChanged() {
+    if (mounted && _watchingConnection) setState(() {});
+  }
+
+  String? _customStatusLabel(Object? value) {
+    if (value is! String) return null;
+    final status = value.trim();
+    return const {'', 'онлайн', 'офлайн', 'не в сети', 'online', 'offline'}
+            .contains(status.toLowerCase())
+        ? null
+        : status;
+  }
+
+  String? get _connectionLabel {
+    final connection = _connection;
+    if (connection == null) return null;
+    return switch (connection.value) {
+      true => 'Онлайн',
+      false => 'Офлайн',
+      null => 'Проверка соединения…',
+    };
   }
 
   Future<void> _pollOnce() async {
@@ -1116,6 +1168,7 @@ class _ProfileScreenState extends State<ProfileScreen>
       return Scaffold(
           body: Center(
               child: Column(mainAxisSize: MainAxisSize.min, children: [
+        if (canRead) const Text('Офлайн'),
         const Text('Сохранённый профиль недоступен.'),
         if (storage != null) storage,
         if (canRead &&
@@ -1152,7 +1205,8 @@ class _ProfileScreenState extends State<ProfileScreen>
           displayName: name.isEmpty ? 'Студент' : name,
           groupLabel: (u['group_name'] ?? '').toString(),
           universityLabel: (u['university'] ?? '').toString(),
-          statusLabel: (u['status'] ?? '').toString(),
+          statusLabel: _customStatusLabel(u['status']),
+          connectionLabel: 'Офлайн',
           avatarBytes: _cachedAvatar,
           feedCards: canShowFeed ? _visibleFeedCards : const [],
           onFeedTap: (_) => _explainOfflineProfileAction(),
@@ -1198,16 +1252,15 @@ class _ProfileScreenState extends State<ProfileScreen>
     final u = _profileScope?.logoutFenced != true &&
             _user?['id'] == _uid ? _user : null;
     final owner = _onlineOwner;
-    final cards = owner != null &&
-            _isOnlineProfileCurrent(owner, _onlineProfileGeneration) &&
-            widget.onlineBarrier?.isOpen != false
+    final profileIsCurrent = owner != null &&
+        _isOnlineProfileCurrent(owner, _onlineProfileGeneration);
+    final cards = profileIsCurrent && widget.onlineBarrier?.isOpen != false
         ? _visibleFeedCards
         : const <ManagedProfileFeedCard>[];
     final first = (u?['name'] ?? '') as String;
     final last = (u?['surname'] ?? '') as String;
     final uni = (u?['university'] ?? '') as String;
     final group = (u?['group_name'] ?? '') as String;
-    final status = (u?['status'] ?? '') as String;
     final fullName = [first, last].where((s) => s.isNotEmpty).join(' ').trim();
 
     // Поднять шапку профиля ~28px: аватар слегка заходит в центр AppBar.
@@ -1263,7 +1316,8 @@ class _ProfileScreenState extends State<ProfileScreen>
             displayName: fullName.isEmpty ? 'Без имени' : fullName,
             groupLabel: group,
             universityLabel: uni.isEmpty ? null : uni,
-            statusLabel: status.isEmpty ? null : status,
+            statusLabel: _customStatusLabel(u?['status']),
+            connectionLabel: profileIsCurrent ? _connectionLabel : null,
             avatarImage: u == null ? null : _onlineAvatar,
             messagesBadge: _unreadTotal,
             friendsBadge: _requestsCount,

@@ -12,7 +12,7 @@
 // comments to participants).
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' show ClientException;
+import 'package:student_platform/src/core/transport_failure.dart';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
 
@@ -167,7 +167,7 @@ class _TopicSelectionCardState extends State<TopicSelectionCard> {
       });
     } catch (error) {
       if (!sameWidget() || (scope != null && owner != null && !scope.isCurrent(owner))) return;
-      final transient = error is TimeoutException || error is ClientException;
+      final transient = isTemporaryTransportFailure(error);
       if (transient) _retryOnResume ??= AppLifecycleListener(onResume: _load);
       final retain = _entryCurrent && _entry != null && transient;
       setState(() {
@@ -565,7 +565,7 @@ class _CollectionCardState extends State<CollectionCard> {
       });
     } catch (error) {
       if (!sameWidget() || (scope != null && owner != null && !scope.isCurrent(owner))) return;
-      final transient = error is TimeoutException || error is ClientException;
+      final transient = isTemporaryTransportFailure(error);
       if (transient) _retryOnResume ??= AppLifecycleListener(onResume: _load);
       final retain = _entryCurrent && _entry != null && transient;
       setState(() {

@@ -115,6 +115,7 @@ class TeamDetailsScreen extends StatelessWidget {
           chatId: chatId,
           store: store,
           capabilities: caps,
+          readOnly: readOnly,
           initialTabIndex: initialTabIndex);
     }
     return BlocProvider<TeamCubit>(
@@ -141,11 +142,13 @@ class _CachedTeamDetails extends StatefulWidget {
       required this.chatId,
       required this.store,
       required this.capabilities,
+      required this.readOnly,
       required this.initialTabIndex});
   final Team team;
   final String chatId;
   final ProjectChatServerCache store;
   final SessionCapabilities capabilities;
+  final bool readOnly;
   final int initialTabIndex;
 
   @override
@@ -358,7 +361,10 @@ class _CachedTeamDetailsState extends State<_CachedTeamDetails>
                   });
                 })), FutureBuilder<String?>(
               key: ValueKey(_revision), future: _draftText,
-              builder: (context, snapshot) => CachedChatComposer(draftText: _allowed ? snapshot.data : null))]),
+              builder: (context, snapshot) => CachedChatComposer(
+                  draftText: _allowed ? snapshot.data : null,
+                  readOnly: widget.readOnly,
+              ))]),
             const Center(child: Text('Сохранённый список файлов недоступен.')),
           ]))
         ]));

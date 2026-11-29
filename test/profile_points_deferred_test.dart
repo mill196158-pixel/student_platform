@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
 import 'package:student_platform/src/ui/profile/profile_screen.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -60,6 +62,62 @@ void main() {
     }
     expect(pointsCalls, 0);
     await tester.pumpWidget(const SizedBox());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('connection changes independently of the saved profile',
+      (tester) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('user', jsonEncode({
+      'id': 'owner',
+      'name': 'Тест',
+      'group_name': 'Группа',
+      'status': 'На паре',
+    }));
+    final firstResult = Completer<bool>();
+    final active = ValueNotifier<bool>(true);
+    addTearDown(active.dispose);
+    var online = false;
+    var probes = 0;
+    await tester.pumpWidget(AppConnectionStatusHost(
+      probe: () {
+        return ++probes == 1 ? firstResult.future : Future.value(online);
+      },
+      child: MaterialApp(home: ProfileScreen(activeListenable: active)),
+    ));
+    await tester.pump();
+    expect(find.text('Проверка соединения…'), findsOneWidget);
+    expect(find.text('Онлайн'), findsNothing);
+    expect(find.text('На паре'), findsOneWidget);
+
+    firstResult.complete(false);
+    await tester.pump();
+    expect(find.text('Офлайн'), findsOneWidget);
+    expect(find.text('Онлайн'), findsNothing);
+
+    for (final connected in [true, false, true]) {
+      online = connected;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump();
+      expect(find.text(connected ? 'Онлайн' : 'Офлайн'), findsOneWidget);
+      expect(find.text(connected ? 'Офлайн' : 'Онлайн'), findsNothing);
+      expect(find.text('Тест'), findsOneWidget);
+      expect(find.text('группа Группа'), findsOneWidget);
+      expect(find.text('На паре'), findsOneWidget);
+    }
+    active.value = false;
+    final beforeHiding = probes;
+    await tester.pump(const Duration(seconds: 5));
+    expect(probes, beforeHiding);
+    active.value = true;
+    await tester.pump();
+    expect(probes, beforeHiding + 1);
+    expect(find.text('Онлайн'), findsOneWidget);
+
+    final beforeClosing = probes;
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+    expect(probes, beforeClosing);
     expect(tester.takeException(), isNull);
   });
 }

@@ -3,22 +3,28 @@ import '../composer.dart';
 
 /// Keeps the chat viewport stable while the composer waits for its session.
 class ChatComposerGate extends StatelessWidget {
+  static const offlineStatus = 'Нет сети. Отправка недоступна.';
+  static const offlineReadOnlyStatus = 'Нет сети. Только чтение.';
+
   const ChatComposerGate({
     super.key,
     required Widget child,
     this.status,
     this.onRetry,
-  }) : child = child;
+  })  : child = child,
+        draftPreview = null;
 
   const ChatComposerGate.placeholder({
     super.key,
     required String this.status,
     this.onRetry,
+    this.draftPreview,
   }) : child = null;
 
   final Widget? child;
   final String? status;
   final VoidCallback? onRetry;
+  final String? draftPreview;
 
   @override
   Widget build(BuildContext context) {
@@ -66,13 +72,26 @@ class ChatComposerGate extends StatelessWidget {
   }
 
   Widget _statusLabel(ColorScheme colors) {
+    final preview = draftPreview;
     return Center(
       child: onRetry == null
           ? Semantics(
               liveRegion: true,
-              child: Text(status!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: colors.onSurfaceVariant)),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(status!,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: colors.onSurfaceVariant)),
+                  if (preview != null && preview.trim().isNotEmpty)
+                    Flexible(
+                      child: Text('Черновик: $preview',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center),
+                    ),
+                ],
+              ),
             )
           : TextButton(
               onPressed: onRetry,

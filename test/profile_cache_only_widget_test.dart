@@ -52,6 +52,7 @@ class _Reader implements CachedHomeScheduleReader {
                   name: 'Сохранённое имя',
                   groupName: 'Группа',
                   university: 'СПбГАСУ',
+                  status: 'Онлайн',
                   avatarUrl: _avatarUrl),
           scheduleDate: DateTime.now(),
           todayLessons: const [],
@@ -149,6 +150,8 @@ void main() {
     }
     expect(find.text('Сохранённое имя'), findsOneWidget);
     expect(find.text('СПбГАСУ, группа Группа'), findsOneWidget);
+    expect(find.text('Офлайн'), findsOneWidget);
+    expect(find.text('Онлайн'), findsNothing);
     ImageProvider? avatar() =>
         tester.widget<CircleAvatar>(find.byType(CircleAvatar)).foregroundImage;
     expect(avatar(), isA<MemoryImage>());
@@ -177,6 +180,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Сохранённый профиль недоступен.'), findsOneWidget);
     expect(find.text('Данные приложения'), findsNothing);
+    expect(find.text('Офлайн'), findsNothing);
     // A valid cached-read permit does not require a saved profile card.
     caps.grant(SessionCapabilityMode.cacheOnly,
         caps.beginAuthorization(scope.capture()!)!);
@@ -193,6 +197,8 @@ void main() {
                 cachedCapabilities: caps))));
     await tester.pumpAndSettle();
     expect(find.text('Сохранённый профиль недоступен.'), findsOneWidget);
+    expect(find.text('Офлайн'), findsOneWidget);
+    expect(find.text('Онлайн'), findsNothing);
     await tester.tap(find.text('Данные приложения'));
     await tester.pumpAndSettle();
     final oldAccess = tester

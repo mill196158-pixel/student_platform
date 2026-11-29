@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -83,6 +84,47 @@ void main() {
     final loader = StrictChatCardLoader(client: client);
     await expectLater(loader.load(scope: scope, chatId: 'chat', messageId: 'message',
         kind: 'collection', entityId: 'entity'), throwsFormatException);
+    scope.dispose();
+    await events.close();
+    await client.dispose();
+  });
+
+  test('offline socket keeps a saved card, a confirmed missing card clears it',
+      () async {
+    final session = fakeSession('strict-a');
+    final events = StreamController<AuthState>.broadcast(sync: true);
+    final scope = AuthSessionScope(
+        currentSession: () => session, authEvents: events.stream);
+    events.add(AuthState(AuthChangeEvent.initialSession, session));
+    var offline = false, available = true;
+    final client = SupabaseClient('http://localhost:54321', 'test',
+        httpClient: MockClient((request) async {
+      if (offline) throw const SocketException('airplane fixture');
+      return http.Response(jsonEncode([
+        {
+          'kind': 'group_collection',
+          'entity_id': 'entity',
+          'card_message_id': 'message',
+          'available': available,
+          'status': available ? 'open' : 'unavailable',
+          if (available) 'title': 'Сохранённая карточка',
+        },
+      ]), 200, request: request, headers: {'content-type': 'application/json'});
+    }));
+    final loader = StrictChatCardLoader(client: client);
+    Future<void> load() async {
+      await loader.load(scope: scope, chatId: 'chat', messageId: 'message',
+          kind: 'collection', entityId: 'entity');
+    }
+    await load();
+    offline = true;
+    await expectLater(load(), throwsA(isA<SocketException>()));
+    expect(loader.peek(scope, 'chat', 'message', 'collection', 'entity')?.title,
+        'Сохранённая карточка');
+    offline = false;
+    available = false;
+    await load();
+    expect(loader.peek(scope, 'chat', 'message', 'collection', 'entity'), isNull);
     scope.dispose();
     await events.close();
     await client.dispose();

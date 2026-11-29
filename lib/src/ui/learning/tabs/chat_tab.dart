@@ -3,6 +3,7 @@ import 'package:student_platform/src/ui/learning/widgets/authorized_file_image.d
 import 'package:student_platform/src/ui/learning/widgets/reentry_image_gate.dart';
 import 'package:student_platform/src/services/chat_file_access.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
 import 'package:student_platform/src/core/session_capabilities_host.dart';
 import 'package:student_platform/src/core/qa_rotation_navigation_guard.dart';
 // ignore_for_file: unnecessary_import, unused_import, unused_field, unused_element, dead_null_aware_expression, invalid_null_aware_operator, unused_local_variable, deprecated_member_use, unnecessary_null_comparison
@@ -247,9 +248,23 @@ class _ChatTabState extends State<ChatTab>
   TeamChatSendAccess? _sendAccess;
   int _sendAccessRequest = 0;
   bool _sendAccessLoading = false;
+  AppConnectionStatus? _connection;
+  bool _recheckSendOnReconnect = false;
+  bool _chatRouteCurrent = true;
 
-  bool get _canSend => !widget.readOnly &&
+  bool get _serverUnavailable => _connection?.value == false;
+  bool get _hasComposerAccess => !widget.readOnly &&
       _sendAccess == TeamChatSendAccess.allowed && _draftCanEdit;
+  bool get _canSend => _hasComposerAccess &&
+      !_serverUnavailable && !_recheckSendOnReconnect;
+
+  String? get _connectionComposerStatus {
+    if (_serverUnavailable) return ChatComposerGate.offlineStatus;
+    if (!_recheckSendOnReconnect) return null;
+    return _sendAccessLoading
+        ? 'Проверяем право отправки…'
+        : 'Не удалось проверить отправку. Повторить';
+  }
 
   bool _capsLoading = true;
   bool _canDeleteMessage(Message m) {
@@ -588,6 +603,7 @@ class _ChatTabState extends State<ChatTab>
   void initState() {
     super.initState();
     _readLifecycle = AppLifecycleListener(onResume: () {
+      unawaited(_connection?.refresh());
       _scheduleSeenCheck();
       if (widget.isActive) unawaited(_refreshSendAccess());
     });
@@ -716,6 +732,46 @@ class _ChatTabState extends State<ChatTab>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final wasCurrent = _chatRouteCurrent;
+    _chatRouteCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    final connection = AppConnectionStatusHost.maybeOf(context);
+    if (!identical(connection, _connection)) {
+      _connection?.removeListener(_onConnectionChanged);
+      _connection = connection;
+      _connection?.addListener(_onConnectionChanged);
+      if (_serverUnavailable) _pauseSendAccess();
+    }
+    if (!wasCurrent && _chatRouteCurrent) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _recheckAfterReconnect();
+      });
+    }
+  }
+
+  void _pauseSendAccess() {
+    _sendAccessRequest++;
+    _sendAccessLoading = false;
+    _recheckSendOnReconnect = true;
+    _composerFocus.unfocus();
+  }
+
+  void _onConnectionChanged() {
+    if (!mounted) return;
+    if (_serverUnavailable) _pauseSendAccess();
+    setState(() {});
+    _recheckAfterReconnect();
+  }
+
+  void _recheckAfterReconnect() {
+    if (_connection?.value == true &&
+        _recheckSendOnReconnect && _chatRouteCurrent && widget.isActive) {
+      unawaited(_refreshSendAccess());
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant ChatTab oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.fileMessageRequest != widget.fileMessageRequest ||
@@ -739,6 +795,7 @@ class _ChatTabState extends State<ChatTab>
 
   @override
   void dispose() {
+    _connection?.removeListener(_onConnectionChanged);
     _readLifecycle.dispose();
     _disposingDraft = true;
     DraftRecoveryJournal.changes.removeListener(_onDraftJournalChanged);
@@ -2178,21 +2235,21 @@ class _ChatTabState extends State<ChatTab>
 
           return Column(
             children: [
-              if (canSend && !_selectingMessages && _draftReady &&
+              if (_hasComposerAccess && !_selectingMessages && _draftReady &&
                   (_draftOwner?.canRead ?? false) && _legacyDraftAvailable)
-                TextButton(onPressed: () => unawaited(_importLegacyDraft()),
+                TextButton(onPressed: canSend ? () => unawaited(_importLegacyDraft()) : null,
                     child: const Text('Восстановить прежний черновик')),
-              if (canSend && !_selectingMessages && _draftReady &&
+              if (_hasComposerAccess && !_selectingMessages && _draftReady &&
                   (_draftOwner?.canRead ?? false) && _recoveredScopedDraft != null)
-                TextButton(onPressed: () => unawaited(_restorePreviousAccountDraft()),
+                TextButton(onPressed: canSend ? () => unawaited(_restorePreviousAccountDraft()) : null,
                     child: const Text('Восстановить сохранённый черновик')),
-              if (canSend && !_selectingMessages && _draftReady &&
+              if (_hasComposerAccess && !_selectingMessages && _draftReady &&
                   (_draftOwner?.canRead ?? false) && _recoveryDrafts.isNotEmpty)
-                TextButton(onPressed: () => unawaited(_restoreRecoveryDraft()),
+                TextButton(onPressed: canSend ? () => unawaited(_restoreRecoveryDraft()) : null,
                     child: const Text('Восстановить несохранённый черновик')),
-              if (canSend && !_selectingMessages && _draftError &&
+              if (_hasComposerAccess && !_selectingMessages && _draftError &&
                   (_draftSeed?.sameEpoch ?? false))
-                TextButton(onPressed: () => unawaited(_initDraftAndForward()),
+                TextButton(onPressed: canSend ? () => unawaited(_initDraftAndForward()) : null,
                     child: const Text('Черновик пока не сохраняется. Повторить')),
               if (_selectingMessages)
                 TopSelectionBar(
@@ -2382,183 +2439,190 @@ class _ChatTabState extends State<ChatTab>
                     );
                   },
                 )
-              else if (!canSend)
+              else if (!_hasComposerAccess)
                 _buildUnavailableComposer()
               else
-                ChatComposerBar(
-                  controller: _ctrl,
-                  focusNode: _composerFocus,
-                  replyTo: _replyTo,
-                  onCloseReply: () {
-                    setState(() => _replyTo = null);
-                    _draftRevision++;
-                    _saveDraftDebounced();
-                  },
-                  forwardCount: _forwardPackageAttached
-                      ? (_stagedForward?.items.length ??
-                          _forwardSelectedIds.length)
-                      : 0,
-                  forwardPreview: _forwardComposerPreview(),
-                  onCancelForward: _forwardPackageAttached
-                      ? () => unawaited(_cancelForwardByUser())
+                ChatComposerGate(
+                  status: _connectionComposerStatus,
+                  onRetry: !_serverUnavailable &&
+                          _recheckSendOnReconnect && !_sendAccessLoading
+                      ? () => unawaited(_refreshSendAccess())
                       : null,
-                  someoneTyping: _someoneTyping,
-                  typingNames: _visibleTypingUsers,
-                  attachedFiles: _att.pending.map((f) {
-                    return AttachedFile(
-                      localId: f.localId,
-                      path: f.path,
-                      name: f.name,
-                      isImage: f.isImage,
-                      size: f.size,
-                      uploadStatus: f.uploadStatus,
-                      progress: f.progress,
-                      errorMessage: f.errorMessage,
-                      uploadedFileId: f.uploadedFileId,
-                    );
-                  }).toList(),
-                  isUploading: _isUploadingAttachments,
-                  hasFailedUploads: _hasFailedAttachments,
-                  isSending: _isSending,
-                  showProposeInPlus:
-                      _composerCaps?.showProposeAssignment ?? true,
-                  showTopicSelectionInPlus: _composerCaps?.showTopicSelection ??
-                      !state.team.isGroupSpaceChat,
-                  showCollectionInPlus: _composerCaps?.showCollection ??
-                      state.team.isGroupSpaceChat,
-                  capabilitiesLoading: _capsLoading,
-                  proposeEnabled: _composerCaps?.canProposeAssignment ?? false,
-                  topicSelectionEnabled: _composerCaps?.canCreateTopicSelection ?? false,
-                  collectionEnabled: _composerCaps?.canCreateCollection ?? false,
-                  proposeDisabledReason:
-                      _composerCaps?.reasonLabel('propose_assignment'),
-                  topicSelectionDisabledReason:
-                      _composerCaps?.reasonLabel('topic_selection'),
-                  collectionDisabledReason:
-                      _composerCaps?.reasonLabel('collection'),
-                  onOpenTopicSelection: () =>
-                      unawaited(_openTopicSelection(context)),
-                  onOpenCollection: () => unawaited(_openCollection(context)),
-                  onSend: () => _send(context),
-                  onAddFile: (ui) {
-                    _att.add(LocalAttach(
-                      path: ui.path,
-                      name: ui.name,
-                      mimeType: ui.isImage
-                          ? 'image/jpeg'
-                          : 'application/octet-stream',
-                      size: ui.size,
-                      isImage: ui.isImage,
-                    ));
-                  },
-                  onRetryFile: (ui) async {
-                    final local =
-                        _att.pending.firstWhere((f) => f.localId == ui.localId);
-                    final teamId = context.read<TeamCubit>().state.team.id;
-                    if (const bool.fromEnvironment('CHAT_ATTACHMENT_SESSION_FENCE_QA') &&
-                        _att.sessionInterrupted) {
-                      final target = _att.ownedTargetForRetry(local);
-                      if (target != null) await _att.retry(local, teamId: teamId, chatId: target);
-                      if (mounted && _att.sessionInterrupted) {
-                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                            content: Text('Не удалось подтвердить сессию. Выбранный файл не удалён.')));
+                  child: ChatComposerBar(
+                    controller: _ctrl,
+                    focusNode: _composerFocus,
+                    replyTo: _replyTo,
+                    onCloseReply: () {
+                      setState(() => _replyTo = null);
+                      _draftRevision++;
+                      _saveDraftDebounced();
+                    },
+                    forwardCount: _forwardPackageAttached
+                        ? (_stagedForward?.items.length ??
+                            _forwardSelectedIds.length)
+                        : 0,
+                    forwardPreview: _forwardComposerPreview(),
+                    onCancelForward: _forwardPackageAttached
+                        ? () => unawaited(_cancelForwardByUser())
+                        : null,
+                    someoneTyping: _someoneTyping,
+                    typingNames: _visibleTypingUsers,
+                    attachedFiles: _att.pending.map((f) {
+                      return AttachedFile(
+                        localId: f.localId,
+                        path: f.path,
+                        name: f.name,
+                        isImage: f.isImage,
+                        size: f.size,
+                        uploadStatus: f.uploadStatus,
+                        progress: f.progress,
+                        errorMessage: f.errorMessage,
+                        uploadedFileId: f.uploadedFileId,
+                      );
+                    }).toList(),
+                    isUploading: _isUploadingAttachments,
+                    hasFailedUploads: _hasFailedAttachments,
+                    isSending: _isSending,
+                    showProposeInPlus:
+                        _composerCaps?.showProposeAssignment ?? true,
+                    showTopicSelectionInPlus: _composerCaps?.showTopicSelection ??
+                        !state.team.isGroupSpaceChat,
+                    showCollectionInPlus: _composerCaps?.showCollection ??
+                        state.team.isGroupSpaceChat,
+                    capabilitiesLoading: _capsLoading,
+                    proposeEnabled: _composerCaps?.canProposeAssignment ?? false,
+                    topicSelectionEnabled: _composerCaps?.canCreateTopicSelection ?? false,
+                    collectionEnabled: _composerCaps?.canCreateCollection ?? false,
+                    proposeDisabledReason:
+                        _composerCaps?.reasonLabel('propose_assignment'),
+                    topicSelectionDisabledReason:
+                        _composerCaps?.reasonLabel('topic_selection'),
+                    collectionDisabledReason:
+                        _composerCaps?.reasonLabel('collection'),
+                    onOpenTopicSelection: () =>
+                        unawaited(_openTopicSelection(context)),
+                    onOpenCollection: () => unawaited(_openCollection(context)),
+                    onSend: () => _send(context),
+                    onAddFile: (ui) {
+                      _att.add(LocalAttach(
+                        path: ui.path,
+                        name: ui.name,
+                        mimeType: ui.isImage
+                            ? 'image/jpeg'
+                            : 'application/octet-stream',
+                        size: ui.size,
+                        isImage: ui.isImage,
+                      ));
+                    },
+                    onRetryFile: (ui) async {
+                      final local =
+                          _att.pending.firstWhere((f) => f.localId == ui.localId);
+                      final teamId = context.read<TeamCubit>().state.team.id;
+                      if (const bool.fromEnvironment('CHAT_ATTACHMENT_SESSION_FENCE_QA') &&
+                          _att.sessionInterrupted) {
+                        final target = _att.ownedTargetForRetry(local);
+                        if (target != null) await _att.retry(local, teamId: teamId, chatId: target);
+                        if (mounted && _att.sessionInterrupted) {
+                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                              content: Text('Не удалось подтвердить сессию. Выбранный файл не удалён.')));
+                        }
+                        return;
                       }
-                      return;
-                    }
-                    final chatId = await _getChatIdForTeam(teamId);
-                    await _att.retry(local, teamId: teamId, chatId: chatId);
-                  },
-                  onRemoveFile: (ui) {
-                    if (ui.path == '__FG__') {
-                      unawaited(_cancelForwardByUser());
-                    } else {
-                      final local = _att.pending
-                          .firstWhere((f) => f.localId == ui.localId);
-                      if (local.canCancel) {
-                        _att.cancel(local);
+                      final chatId = await _getChatIdForTeam(teamId);
+                      await _att.retry(local, teamId: teamId, chatId: chatId);
+                    },
+                    onRemoveFile: (ui) {
+                      if (ui.path == '__FG__') {
+                        unawaited(_cancelForwardByUser());
                       } else {
-                        _att.remove(local);
+                        final local = _att.pending
+                            .firstWhere((f) => f.localId == ui.localId);
+                        if (local.canCancel) {
+                          _att.cancel(local);
+                        } else {
+                          _att.remove(local);
+                        }
                       }
-                    }
-                  },
-                  onPickImage: () async {
-                    final owner = ChatFileAccess.userId;
-                    final epoch = ChatFileAccess.generation;
-                    final teamId = context.read<TeamCubit>().state.team.id;
-                    bool current() => mounted && owner != null &&
-                        ChatFileAccess.userId == owner &&
-                        ChatFileAccess.generation == epoch &&
-                        context.read<TeamCubit>().state.team.id == teamId;
-                    final compress = await choosePhotoSendMode(context);
-                    if (compress == null || !current()) return;
-                    final images = await _fileService.pickImages();
-                    if (!current()) return;
-                    final attachments = <LocalAttach>[];
-                    for (final image in images) {
-                      final size = await image.length();
+                    },
+                    onPickImage: () async {
+                      final owner = ChatFileAccess.userId;
+                      final epoch = ChatFileAccess.generation;
+                      final teamId = context.read<TeamCubit>().state.team.id;
+                      bool current() => mounted && owner != null &&
+                          ChatFileAccess.userId == owner &&
+                          ChatFileAccess.generation == epoch &&
+                          context.read<TeamCubit>().state.team.id == teamId;
+                      final compress = await choosePhotoSendMode(context);
+                      if (compress == null || !current()) return;
+                      final images = await _fileService.pickImages();
                       if (!current()) return;
-                      attachments.add(
-                        LocalAttach(
-                          path: image.path,
-                          name: image.path.split(RegExp(r'[\\/]')).last,
-                          mimeType: 'image/jpeg',
-                          size: size,
-                          isImage: true,
-                          preserveOriginal: !compress,
-                        ),
-                      );
-                    }
-                    await _queueAndUploadAttachments(attachments, guard: current);
-                  },
-                  onOpenEmoji: () {
-                    _composerFocus.requestFocus();
-                    services.SystemChannels.textInput
-                        .invokeMethod('TextInput.show');
-                  },
-                  onAttachFile: () async {
-                    final files = await _fileService.pickFiles();
-                    final attachments = <LocalAttach>[];
-                    for (final file in files) {
-                      attachments.add(
-                        LocalAttach(
-                          path: file.path,
-                          name: file.path.split(RegExp(r'[\\/]')).last,
-                          mimeType: 'application/octet-stream',
-                          size: await file.length(),
-                          isImage: false,
-                        ),
-                      );
-                    }
-                    await _queueAndUploadAttachments(attachments);
-                  },
-                  onPasteFile: _pasteFileFromClipboard,
-                  onPinText: (text) => _pinsCtl.pinText(text),
-                  onFind: () async {
-                    // Показать ТОЛЬКО верхнюю строку поиска, без нижнего листа
-                    FocusScope.of(context).unfocus();
-                    _search.setActive(true);
-                  },
-                  onPropose:
-                      (title, description, link, due, attachments) async {
-                    try {
-                      await context.read<TeamCubit>().proposeAssignment(
-                            title: title,
-                            description: description,
-                            link: link,
-                            due: due,
-                            attachments: attachments,
-                          );
-                    } catch (_) {
-                      if (!mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text(
-                            'Не удалось создать задание в чате. Попробуйте ещё раз.',
+                      final attachments = <LocalAttach>[];
+                      for (final image in images) {
+                        final size = await image.length();
+                        if (!current()) return;
+                        attachments.add(
+                          LocalAttach(
+                            path: image.path,
+                            name: image.path.split(RegExp(r'[\\/]')).last,
+                            mimeType: 'image/jpeg',
+                            size: size,
+                            isImage: true,
+                            preserveOriginal: !compress,
                           ),
-                        ),
-                      );
-                    }
-                  },
+                        );
+                      }
+                      await _queueAndUploadAttachments(attachments, guard: current);
+                    },
+                    onOpenEmoji: () {
+                      _composerFocus.requestFocus();
+                      services.SystemChannels.textInput
+                          .invokeMethod('TextInput.show');
+                    },
+                    onAttachFile: () async {
+                      final files = await _fileService.pickFiles();
+                      final attachments = <LocalAttach>[];
+                      for (final file in files) {
+                        attachments.add(
+                          LocalAttach(
+                            path: file.path,
+                            name: file.path.split(RegExp(r'[\\/]')).last,
+                            mimeType: 'application/octet-stream',
+                            size: await file.length(),
+                            isImage: false,
+                          ),
+                        );
+                      }
+                      await _queueAndUploadAttachments(attachments);
+                    },
+                    onPasteFile: _pasteFileFromClipboard,
+                    onPinText: (text) => _pinsCtl.pinText(text),
+                    onFind: () async {
+                      // Показать ТОЛЬКО верхнюю строку поиска, без нижнего листа
+                      FocusScope.of(context).unfocus();
+                      _search.setActive(true);
+                    },
+                    onPropose:
+                        (title, description, link, due, attachments) async {
+                      try {
+                        await context.read<TeamCubit>().proposeAssignment(
+                              title: title,
+                              description: description,
+                              link: link,
+                              due: due,
+                              attachments: attachments,
+                            );
+                      } catch (_) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Не удалось создать задание в чате. Попробуйте ещё раз.',
+                            ),
+                          ),
+                        );
+                      }
+                    },
+                  ),
                 ),
             ],
           );
@@ -2692,15 +2756,18 @@ class _ChatTabState extends State<ChatTab>
       _repo.getMainChatId(teamId);
 
   Future<void> _refreshSendAccess() async {
-    if (!mounted || widget.readOnly || _sendAccessLoading) return;
+    if (!mounted || widget.readOnly || _sendAccessLoading ||
+        _serverUnavailable) return;
     final seed = _draftSeed;
     if (seed == null) return;
     final teamId = context.read<TeamCubit>().state.team.id;
     final request = ++_sendAccessRequest;
     _sendAccessLoading = true;
+    if (_recheckSendOnReconnect) setState(() {});
 
     bool current() => mounted && request == _sendAccessRequest &&
-        !widget.readOnly && context.read<TeamCubit>().state.team.id == teamId;
+        !widget.readOnly && !_serverUnavailable &&
+        context.read<TeamCubit>().state.team.id == teamId;
 
     var result = TeamChatSendAccess.unavailable;
     try {
@@ -2719,19 +2786,26 @@ class _ChatTabState extends State<ChatTab>
       // A slow connection is not evidence that the chat is read-only.
     } finally {
       if (current()) {
-        _sendAccessLoading = false;
-        if (_sendAccess != result) {
-          if (result != TeamChatSendAccess.allowed) _composerFocus.unfocus();
-          setState(() => _sendAccess = result);
-        }
+        final keepLocked = _recheckSendOnReconnect &&
+            result == TeamChatSendAccess.unavailable;
+        if (result != TeamChatSendAccess.allowed) _composerFocus.unfocus();
+        setState(() {
+          _sendAccessLoading = false;
+          _recheckSendOnReconnect = keepLocked;
+          // Keep the existing composer and draft in place while the live
+          // permission is unconfirmed. Interaction remains blocked.
+          if (!keepLocked || _sendAccess == null) _sendAccess = result;
+        });
       }
     }
   }
 
   Widget _buildUnavailableComposer() {
     if (widget.readOnly) {
-      return const ChatComposerGate.placeholder(
-        status: 'Только чтение. Семестр завершён.',
+      return ChatComposerGate.placeholder(
+        status: _serverUnavailable
+            ? ChatComposerGate.offlineReadOnlyStatus
+            : 'Только чтение. Семестр завершён.',
       );
     }
     if (_draftSeed?.matchesCurrentIdentity != true) {
@@ -2740,14 +2814,25 @@ class _ChatTabState extends State<ChatTab>
       );
     }
     if (_sendAccess == TeamChatSendAccess.readOnly) {
-      return const ChatComposerGate.placeholder(
-        status: 'Только чтение. Отправка недоступна.',
+      return ChatComposerGate.placeholder(
+        status: _serverUnavailable
+            ? ChatComposerGate.offlineReadOnlyStatus
+            : 'Только чтение. Отправка недоступна.',
       );
     }
-    if (_sendAccess == TeamChatSendAccess.unavailable) {
+    if (_serverUnavailable) {
+      return const ChatComposerGate.placeholder(
+        status: ChatComposerGate.offlineStatus,
+      );
+    }
+    if (_sendAccess == TeamChatSendAccess.unavailable ||
+        _recheckSendOnReconnect) {
       return ChatComposerGate.placeholder(
-        status: 'Не удалось проверить отправку. Повторить',
-        onRetry: () => unawaited(_refreshSendAccess()),
+        status: _connectionComposerStatus ??
+            'Не удалось проверить отправку. Повторить',
+        onRetry: _sendAccessLoading
+            ? null
+            : () => unawaited(_refreshSendAccess()),
       );
     }
     if (_draftError) {

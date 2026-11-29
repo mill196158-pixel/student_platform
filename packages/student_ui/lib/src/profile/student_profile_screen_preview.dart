@@ -14,6 +14,7 @@ class StudentProfileScreenPreview extends StatelessWidget {
     required this.groupLabel,
     this.universityLabel,
     this.statusLabel,
+    this.connectionLabel,
     this.guest = false,
     this.footer,
     this.avatarBytes,
@@ -46,6 +47,7 @@ class StudentProfileScreenPreview extends StatelessWidget {
   final String groupLabel;
   final String? universityLabel;
   final String? statusLabel;
+  final String? connectionLabel;
   final Uint8List? avatarBytes;
   final String? avatarUrl;
   final ImageProvider? avatarImage;
@@ -102,6 +104,7 @@ class StudentProfileScreenPreview extends StatelessWidget {
               groupLabel: groupLabel,
               universityLabel: universityLabel,
               statusLabel: statusLabel,
+              connectionLabel: connectionLabel,
               avatarBytes: avatarBytes,
               avatarUrl: avatarUrl,
               avatarImage: avatarImage,
@@ -283,6 +286,7 @@ class _SoftHeader extends StatelessWidget {
     required this.groupLabel,
     this.universityLabel,
     this.statusLabel,
+    this.connectionLabel,
     this.avatarBytes,
     this.avatarUrl,
     this.avatarImage,
@@ -293,6 +297,7 @@ class _SoftHeader extends StatelessWidget {
   final String groupLabel;
   final String? universityLabel;
   final String? statusLabel;
+  final String? connectionLabel;
   final Uint8List? avatarBytes;
   final String? avatarUrl;
   final ImageProvider? avatarImage;
@@ -352,6 +357,17 @@ class _SoftHeader extends StatelessWidget {
           ),
           textAlign: TextAlign.center,
         ),
+        if (connectionLabel != null) ...[
+          const SizedBox(height: 6),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              connectionLabel!,
+              style: text.bodyLarge,
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ],
         if (statusLabel != null && statusLabel!.trim().isNotEmpty) ...[
           const SizedBox(height: 6),
           Text(

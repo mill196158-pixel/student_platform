@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:student_platform/src/core/auth_session_scope.dart';
+import 'package:student_platform/src/core/transport_failure.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:http/http.dart' show ClientException;
 
 import '../../../../chats/core/project_chat_server_cache.dart';
 
@@ -113,7 +113,7 @@ class StrictChatCardLoader {
         }
       }
     } catch (error, stack) {
-      if (error is! TimeoutException && error is! ClientException) {
+      if (!isTemporaryTransportFailure(error)) {
         for (final request in requests) {
           updates[request.identity] = null;
         }

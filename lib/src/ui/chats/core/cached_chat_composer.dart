@@ -1,27 +1,19 @@
 import 'package:flutter/material.dart';
 
-/// Read-only offline composer. Its caller supplies any authorized saved text.
+import '../../learning/tabs/chat/composer/chat_composer_gate.dart';
+
+/// Offline read-only footer with an optional authorized draft preview.
 class CachedChatComposer extends StatelessWidget {
-  const CachedChatComposer({super.key, this.draftText});
+  const CachedChatComposer({super.key, this.draftText, this.readOnly = false});
 
   final String? draftText;
+  final bool readOnly;
 
   @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    return SafeArea(top: false, child: Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      child: Semantics(label: 'Отправка сообщений недоступна без сети', enabled: false,
-        child: Row(children: [
-          const IconButton(onPressed: null, icon: Icon(Icons.add_circle_outline)),
-          Expanded(child: TextFormField(key: ValueKey(draftText), initialValue: draftText, enabled: false, decoration: InputDecoration(
-            hintText: 'Сообщение', filled: true,
-            fillColor: colors.surfaceContainerHighest,
-            suffixIcon: const Icon(Icons.attach_file),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(28),
-                borderSide: BorderSide.none),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12)))),
-          const IconButton(onPressed: null, icon: Icon(Icons.arrow_upward)),
-        ]))));
-  }
+  Widget build(BuildContext context) => ChatComposerGate.placeholder(
+        status: readOnly
+            ? ChatComposerGate.offlineReadOnlyStatus
+            : ChatComposerGate.offlineStatus,
+        draftPreview: draftText,
+      );
 }
