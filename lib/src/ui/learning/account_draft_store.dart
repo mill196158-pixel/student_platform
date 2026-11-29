@@ -107,6 +107,7 @@ class AccountDraftStore {
 class AccountDraftWriter {
   AccountDraftWriter(this.store, this.owner, this.conversation,
       {this.onFailure, this.onJournalFailure, this.onRecoveryChange,
+      this.persistenceAllowed,
       DraftRecoveryJournal? journal})
       : _journal = journal ?? DraftRecoveryJournal() {
     owner.changes.addListener(_changed);
@@ -117,6 +118,8 @@ class AccountDraftWriter {
   final void Function()? onFailure;
   final void Function()? onJournalFailure;
   final void Function()? onRecoveryChange;
+  final bool Function()? persistenceAllowed;
+  bool get _canPersist => persistenceAllowed?.call() ?? true;
   Map<String, dynamic>? _pending;
   int _revision = 0;
   bool _writing = false;
@@ -164,7 +167,13 @@ class AccountDraftWriter {
     _changed();
   }
 
+  void resumePersistence() => _changed();
+
   void _changed() {
+    if (!_canPersist) {
+      if (_closed) owner.changes.removeListener(_changed);
+      return;
+    }
     if (owner.canSave) {
       for (final revision in _canonicalConfirmations.toList()) {
         _resolveConfirmedJournal(revision);
@@ -181,7 +190,7 @@ class AccountDraftWriter {
       _journal.appendOperation(project: owner.project, owner: owner.userId,
           sessionId: owner.sessionId, conversation: conversation,
           draft: snapshot, streamId: _journalStream, permitted: () =>
-              staged ? owner.canSave : owner.canJournal).then((operation) {
+              _canPersist && (staged ? owner.canSave : owner.canJournal)).then((operation) {
         if (operation != null) {
           _journalRevision = revision;
           _journalOperations.clear();
@@ -194,9 +203,9 @@ class AccountDraftWriter {
             _preHydration = false;
           }
         }
-        else if ((staged && owner.canSave) || owner.canJournal) (onJournalFailure ?? onFailure)?.call();
+        else if (_canPersist && ((staged && owner.canSave) || owner.canJournal)) (onJournalFailure ?? onFailure)?.call();
       }).catchError((Object _) {
-        if ((staged && owner.canSave) || owner.canJournal) (onJournalFailure ?? onFailure)?.call();
+        if (_canPersist && ((staged && owner.canSave) || owner.canJournal)) (onJournalFailure ?? onFailure)?.call();
       }).whenComplete(() {
         _journaling = false;
         _journalInFlightRevision = null;
@@ -218,7 +227,7 @@ class AccountDraftWriter {
     _writing = true;
     var savedSuccessfully = false;
     store.write(owner.project, owner.userId, conversation, snapshot,
-        () => owner.canSave).then((saved) {
+        () => _canPersist && owner.canSave).then((saved) {
       savedSuccessfully = saved;
       if (saved) {
         if (revision == _revision) _pending = null;
@@ -231,7 +240,7 @@ class AccountDraftWriter {
       _writing = false;
       if (_pending != null && revision != _revision) _changed();
       if (!savedSuccessfully && _pending != null && revision == _revision &&
-          owner.canSave) {
+          _canPersist && owner.canSave) {
         if (_attempt < 3) {
           Future<void>.delayed(const Duration(milliseconds: 250), _changed);
         } else {
@@ -246,10 +255,10 @@ class AccountDraftWriter {
 
   void _resolveConfirmedJournal(int revision) {
     final operation = _journalOperations[revision];
-    if (operation == null || !_canonicalConfirmations.contains(revision) || !owner.canSave) return;
+    if (!_canPersist || operation == null || !_canonicalConfirmations.contains(revision) || !owner.canSave) return;
     _journal.markResolved(project: owner.project, owner: owner.userId,
         conversation: conversation, operationId: operation,
-        permitted: () => owner.canSave).then((resolved) {
+        permitted: () => _canPersist && owner.canSave).then((resolved) {
       if (resolved) {
         _journalOperations.remove(revision);
         _canonicalConfirmations.remove(revision);

@@ -155,7 +155,7 @@ Future<void> _verifyWaterChatRoutes(
       await wait(() => held.received.isCompleted,
           '${course.title}: did not check independent membership via $path');
       expect(composer, findsNothing);
-      expect(inside(route, find.text('Подключение к чату…')), findsOneWidget);
+      expect(inside(route, find.byTooltip('Подключение к чату…')), findsOneWidget);
       await wait(() => inside(route, find.text(course.history)).evaluate().isNotEmpty,
           '${course.title}: expected original history via $path');
       final before = tester.getRect(historyList);
@@ -251,7 +251,7 @@ Future<void> _verifyWaterChatRoutes(
   await tap(openInbox);
   await tap(inboxRow(reliability));
   final readOnly = currentTeam(reliability);
-  await wait(() => inside(readOnly, find.text('Только чтение. Отправка недоступна.'))
+  await wait(() => inside(readOnly, find.byTooltip('Только чтение. Отправка недоступна.'))
       .evaluate().isNotEmpty, 'Readable history without write membership');
   expect(inside(readOnly, find.text(reliability.history)), findsOneWidget);
   expect(inside(readOnly, find.byType(EditableText)), findsNothing);
@@ -528,7 +528,7 @@ void main() {
       await tap(projectRow);
       await waitForProject();
       await wait(() => slow.received.isCompleted, 'Held rights response');
-      final connecting = find.text('Подключение к чату…');
+      final connecting = find.byTooltip('Подключение к чату…');
       expect(connecting, findsOneWidget);
       expect(composer, findsNothing);
       final shortMessage = find.text('Расчёт моста: проект 036').hitTestable();
@@ -660,7 +660,7 @@ void main() {
           () =>
               isCurrent(emptyTeam) &&
               find
-                  .text('Только чтение. Отправка недоступна.')
+                  .byTooltip('Только чтение. Отправка недоступна.')
                   .evaluate()
                   .isNotEmpty,
           'Archive lookup excludes an otherwise eligible member');
@@ -755,7 +755,7 @@ void main() {
       await waitForProject();
       await wait(
           () => find
-              .text('Только чтение. Отправка недоступна.')
+              .byTooltip('Только чтение. Отправка недоступна.')
               .evaluate()
               .isNotEmpty,
           'Accessible read-only state');
@@ -763,7 +763,7 @@ void main() {
       stale.release.complete();
       await t.pump(const Duration(milliseconds: 500));
       expect(composer, findsNothing);
-      expect(find.text('Только чтение. Отправка недоступна.'), findsOneWidget);
+      expect(find.byTooltip('Только чтение. Отправка недоступна.'), findsOneWidget);
       await wait(
           () => find.text('Расчёт моста: проект 036').evaluate().isNotEmpty,
           'History remains available for reading');

@@ -18,6 +18,7 @@ import 'package:path_provider_windows/path_provider_windows.dart';
 import 'package:student_platform/src/ui/learning/account_draft_store.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/core/offline_policy_grant.dart';
@@ -169,10 +170,13 @@ void main() {
             caps.beginAuthorization(scope.capture()!)!),
         isTrue);
     final start = Stopwatch()..start();
+    final Future<bool> Function() reachability = () async => !transport.offline;
     Future<void> mount(Widget home) => tester.pumpWidget(AuthSessionScopeHost(
         createScope: () => scope,
-        child: MaterialApp(
-            key: ObjectKey(home), theme: AppTheme.light().data, home: home)));
+        child: AppConnectionStatusHost(
+            probe: enableOnlineRestart ? reachability : null,
+            child: MaterialApp(key: ObjectKey(home),
+                theme: AppTheme.light().data, home: home))));
     Future<void> wait(Finder finder) async {
       for (var t = 0; t < 180 && finder.evaluate().isEmpty; t++) {
         await tester.runAsync(
@@ -374,6 +378,53 @@ void main() {
       expect(cubit.state.chatRefreshing, isFalse);
       expect(transport.chatPageBodies, hasLength(1));
       print('PASS cold online process rendered Windows cache before a single latest-page response; pid=$pid');
+
+      final editor = find.descendant(
+          of: chat, matching: find.byType(EditableText));
+      await wait(editor.hitTestable());
+      const existing = 'Existing draft before airplane mode';
+      await tester.enterText(editor, existing);
+      final userId = auth.currentUser!.id;
+      final teamId = ids['team'] as String;
+      final drafts = AccountDraftStore();
+      Future<Map<String, dynamic>?> readDraft() => drafts.read(
+          'http://127.0.0.1:55321', userId, teamId, () => true);
+      for (var frame = 0; frame < 180; frame++) {
+        await tester.pump(const Duration(milliseconds: 30));
+        if ((await tester.runAsync(readDraft))?['text'] == existing) break;
+      }
+      expect((await tester.runAsync(readDraft))?['text'], existing);
+      tester.testTextInput.hide();
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump(const Duration(milliseconds: 400));
+      final viewport = find.descendant(of: chat, matching: find.byType(ListView)).last;
+      final bounds = tester.getRect(viewport);
+      final send = find.descendant(of: chat, matching: find.byTooltip('Отправить'));
+      final position = tester.getCenter(send);
+      final before = await tester.runAsync(() async => jsonEncode(await readDraft()));
+      await tester.enterText(editor, 'An update still waiting for its debounce');
+      transport.requests.clear();
+      transport.offline = true;
+      final connection = AppConnectionStatusHost.maybeRead(tester.element(chat))!;
+      await tester.runAsync(connection.refresh);
+      await tester.pump();
+      expect(find.byTooltip(ChatComposerGate.offlineStatus), findsOneWidget);
+      expect(editor.hitTestable(), findsNothing);
+      expect(saved, findsWidgets);
+      expect(tester.getRect(viewport), bounds);
+      expect(tester.getCenter(send), position);
+      await tester.tapAt(position);
+      // Leaving a chat while offline must not force a local draft write.
+      await tester.binding.handlePopRoute();
+      for (var frame = 0; frame < 25; frame++) {
+        await tester.pump(const Duration(milliseconds: 30));
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+      }
+      expect(await tester.runAsync(() async => jsonEncode(await readDraft())), before);
+      expect(transport.requests.where((path) =>
+          path.contains('send') || path.contains('mark_read') ||
+          path.contains('reaction') || path.contains('notification')), isEmpty);
+      print('PASS in-place airplane mode retained history/composer geometry with draft unchanged and no write RPC');
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       ProjectChatServerCache.qaInstance = null;

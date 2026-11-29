@@ -2,6 +2,8 @@ import 'package:student_platform/src/ui/learning/tabs/chat/models/chat_card_enve
 import 'package:student_ui/student_ui.dart' show ProductLoadingIndicator;
 import 'package:student_platform/src/services/chat_file_access.dart';
 import 'package:student_platform/src/core/online_side_effect_barrier.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_gate.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/core/session_capabilities_host.dart';
 import 'package:student_platform/src/core/qa_rotation_navigation_guard.dart';
@@ -251,6 +253,32 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   bool _dmAvailable = true;
   bool _blockActionBusy = false;
 
+  AppConnectionStatus? _connection;
+  bool _serverUnavailable = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = _initialCachedOnly ? null : AppConnectionStatusHost.maybeOf(context);
+    if (identical(next, _connection)) return;
+    _connection?.removeListener(_onConnectionChanged);
+    _connection = next;
+    _serverUnavailable = next?.value == false;
+    next?.addListener(_onConnectionChanged);
+  }
+
+  void _onConnectionChanged() {
+    if (!mounted) return;
+    final reachable = _connection?.value;
+    if (reachable != null) _serverUnavailable = !reachable;
+    if (reachable == true) _draftWriterDm?.resumePersistence();
+    if (_serverUnavailable) {
+      _draftSaveTimerDm?.cancel();
+      _composerFocus.unfocus();
+    }
+    setState(() {});
+  }
+
   bool get _canComposeDm {
     var allowed = !_isDm ||
         (_dmComposerReady && _dmBlockLoaded && _dmAvailable && !_blockActionBusy &&
@@ -259,7 +287,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       allowed = widget.debugCanComposeDm?.call() ?? allowed;
       return true;
     }());
-    return allowed;
+    return allowed && !_serverUnavailable;
   }
 
   Future<void> _pickPhotoForChat() async {
@@ -445,6 +473,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
   @override
   void dispose() {
+    _connection?.removeListener(_onConnectionChanged);
     _quoteHighlightTimer?.cancel();
     _readLifecycle?.dispose();
     DraftRecoveryJournal.changes.removeListener(_onDraftJournalChangedDm);
@@ -655,6 +684,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   void _setDraftReply(Message? message) {
+    if (_serverUnavailable) return;
     setState(() => _replyTo = message);
     if (_isDm) {
       _draftRevisionDm++;
@@ -668,7 +698,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _saveDraftDm() async {
-    if (_isDm && !_dmComposerReady) return;
+    if (_serverUnavailable || (_isDm && !_dmComposerReady)) return;
     if (_currentChatIdDm == null) return;
     final filesData = _att.pending
         .map((f) => {
@@ -712,6 +742,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     if (_draftOwnerDm == null) owner.changes.addListener(_onDraftOwnerChangedDm);
     _draftOwnerDm = owner;
     _draftWriterDm ??= AccountDraftWriter(_accountDraftStore, owner, _currentChatIdDm!,
+        persistenceAllowed: () => !_serverUnavailable,
         onFailure: () {
           if (mounted) _showSnack('Не удалось сохранить черновик. Попробуйте ещё раз.');
         }, onJournalFailure: () {
@@ -1268,6 +1299,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _sendForwardHere(ForwardPayload payload, List<String> _) async {
+    if (!mounted || _serverUnavailable) return;
     final replyId = _replyTo?.id;
 
     await widget.service.sendText(
@@ -1603,7 +1635,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _markReadSafely(String lastId) async {
-    if (qaNoAutomaticWrites) return;
+    if (qaNoAutomaticWrites || _serverUnavailable) return;
     if (lastId.isEmpty || lastId.startsWith('local_')) return;
     await _runAutoWork((allowed) async {
       try {
@@ -1614,7 +1646,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
         if (chat == null || chat.isEmpty || owner == null ||
             message == null || message.id != lastId) return;
         final route = ModalRoute.of(context);
-        bool current() => mounted && allowed() && owner.current() &&
+        bool current() => mounted && !_serverUnavailable && allowed() && owner.current() &&
             identical(widget.service, service) && _currentChatIdDm == chat &&
             (route?.isCurrent ?? true);
         await _readProgress.mark(scope: (owner.session, chat), messageId: lastId,
@@ -1719,9 +1751,10 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
         );
       },
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || _serverUnavailable) return;
 
     for (final m in deletable) {
+      if (!mounted || _serverUnavailable) return;
       try {
         await widget.service.deleteMessage(m.id);
       } catch (_) {
@@ -1843,13 +1876,15 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     final epoch = ChatFileAccess.generation;
     final binding = ChatFileAccess.currentSessionBinding;
     final route = ModalRoute.of(context);
-    return () => mounted && identical(widget.service, service) &&
+    return () => mounted && !_serverUnavailable &&
+        identical(widget.service, service) &&
         chat == _currentChatIdDm && owner != null && owner == ChatFileAccess.userId &&
         epoch == ChatFileAccess.generation && binding == ChatFileAccess.currentSessionBinding &&
         (route?.isCurrent ?? true);
   }
 
   Future<void> _send(String text) async {
+    if (_serverUnavailable) return;
     if (_editingMessage != null) {
       await _submitInlineEdit();
       return;
@@ -2527,6 +2562,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                     if (p.refId != null) _chatScroll.scrollToMessage(p.refId!);
                   },
                   onUnpin: (p) async {
+                    if (_serverUnavailable) return;
                     if (p.type == PinType.message && p.refId != null) {
                       try {
                         await widget.service.pinMessage(p.refId!, false);
@@ -2575,8 +2611,8 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                               ca.ChatActions.showReactionPicker(
                                   ctx,
                                   (emoji) =>
-                                      widget.service.toggleReaction(id, emoji)),
-                          onReactionSelected: widget.service.toggleReaction,
+                                      _reactWhileOnline(id, emoji)),
+                          onReactionSelected: _reactWhileOnline,
                           canDeleteMessage: _canDelete,
                           canEditMessage: _canEdit,
                           onMenuAction: _handlePackageMenuAction,
@@ -2711,12 +2747,14 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                           )
                         : isDm
                             ? DmComposerBar(
-                                unavailableLabel: _canComposeDm
-                                    ? null
-                                    : _chatInitializationFailed
+                                unavailableLabel: _serverUnavailable
+                                    ? ChatComposerGate.offlineStatus
+                                    : _canComposeDm
+                                        ? null
+                                        : _chatInitializationFailed
                                         ? 'Не удалось открыть чат. Повторить'
                                         : 'Подключение к чату…',
-                                onRetryAvailability: _chatInitializationFailed
+                                onRetryAvailability: !_serverUnavailable && _chatInitializationFailed
                                     ? _initializeChat
                                     : null,
                                 controller: _ctrl,
@@ -3177,6 +3215,12 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     unawaited(_loadComposerCapabilities());
   }
 
+  Future<void> _reactWhileOnline(String id, String emoji) async {
+    if (mounted && !_serverUnavailable) {
+      await widget.service.toggleReaction(id, emoji);
+    }
+  }
+
   void _showMessageActions(BuildContext ctx, Message m,
       {Rect? targetRect,
       Uint8List? bubbleBytes,
@@ -3214,6 +3258,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
           await _startForwardSelection([m]);
         },
         onTogglePin: () async {
+          if (!mounted || _serverUnavailable) return;
           try {
             await widget.service.pinMessage(m.id, !m.isPinned);
           } catch (_) {
@@ -3221,13 +3266,17 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                 m.isPinned ? 'Не удалось открепить' : 'Не удалось закрепить');
           }
         },
-        onDeleteIfAllowed: () async => widget.service.deleteMessage(m.id),
+        onDeleteIfAllowed: () async {
+          if (mounted && !_serverUnavailable) {
+            await widget.service.deleteMessage(m.id);
+          }
+        },
         onEditIfAllowed: _canEdit(m)
             ? () async {
                 _editMessage(m);
               }
             : null,
-        onReact: (emoji) => widget.service.toggleReaction(m.id, emoji),
+        onReact: (emoji) => _reactWhileOnline(m.id, emoji),
         onSelect: () {
           _selectedIds.add(m.id);
           _setSelecting(true);
@@ -3239,6 +3288,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _handlePackageMenuAction(Message m, String action) async {
+    if (_serverUnavailable && action != 'Скопировать' && action != 'Выбрать') return;
     switch (action) {
       case 'Ответить':
         _setDraftReply(m);

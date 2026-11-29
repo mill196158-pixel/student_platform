@@ -144,7 +144,7 @@ void main() {
     expect(find.text('Карточка недоступна'), findsNothing);
     expect(find.text('Секретный заголовок'), findsNothing);
     expect(tester.widget<ProfileAvatar>(find.byType(ProfileAvatar).first).imageUrl, '');
-    expect(find.text('Нет сети. Отправка недоступна.'), findsOneWidget);
+    expect(find.byTooltip('Нет сети. Отправка недоступна.'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
     expect(find.textContaining('сохранённый черновик'), findsNothing);
     final footer = find.byType(CachedChatComposer);

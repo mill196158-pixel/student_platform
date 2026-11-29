@@ -528,12 +528,13 @@ void main() {
       final detail = find.byType(SavedSubjectInfoScreen);
       final team = find.byType(TeamDetailsScreen);
       final cachedComposer = find.byType(CachedChatComposer);
-      final liveComposer = find.byType(Composer);
+      final liveComposer = find.byWidgetPredicate(
+          (widget) => widget is Composer && !widget.isPreview);
       final liveGate = find.byWidgetPredicate((widget) =>
           widget is ChatComposerGate &&
           (widget.status == _noNetwork || widget.status == _readOnly));
-      final offlineStatus = find.text(_noNetwork);
-      final readOnlyStatus = find.text(_readOnly);
+      final offlineStatus = find.byTooltip(_noNetwork);
+      final readOnlyStatus = find.byTooltip(_readOnly);
       final marker = find.text(_message, findRichText: true);
 
       Future<void> openSavedChat(String title, String content) async {

@@ -360,7 +360,7 @@ void main() {
       final openHeight = tester.getSize(find.byType(Composer)).height;
       await tester.pumpWidget(fixture(scale: 1.6, blocked: permissionsMessage));
       await tester.pumpAndSettle();
-      expect(find.text(permissionsMessage), findsOneWidget);
+      expect(find.byTooltip(permissionsMessage), findsOneWidget);
       expect(input.hitTestable(), findsNothing);
       expect(send.hitTestable(), findsNothing);
       expect(tester.getSize(find.byType(Composer)).height, openHeight);

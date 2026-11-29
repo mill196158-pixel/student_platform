@@ -55,7 +55,10 @@ class Composer extends StatefulWidget {
   static double restingHeightOf(BuildContext context) =>
       controlSize + 1 + _bodyPadding.vertical + bottomPaddingOf(context);
 
-  final TextEditingController controller;
+  final TextEditingController? _controller;
+  TextEditingController get controller => _controller!;
+  final String? previewText;
+  bool get isPreview => _controller == null;
   final String? pickedImagePath;
   final Widget? leftButton;
   final VoidCallback onOpenEmoji;
@@ -78,7 +81,7 @@ class Composer extends StatefulWidget {
 
   const Composer({
     super.key,
-    required this.controller,
+    required TextEditingController controller,
     required this.pickedImagePath,
     required this.onOpenEmoji,
     required this.onSend,
@@ -98,7 +101,34 @@ class Composer extends StatefulWidget {
     this.hasFailedUploads = false,
     this.isSending = false,
     this.onRetryFile,
-  });
+  }) : _controller = controller, previewText = null;
+
+  /// The ordinary surface without an input connection or callable actions.
+  const Composer.preview({super.key, this.previewText})
+      : _controller = null,
+        pickedImagePath = null,
+        leftButton = null,
+        onOpenEmoji = _ignoreTap,
+        onSend = _ignoreTap,
+        onClearPicked = _ignoreTap,
+        onPickImage = _ignorePick,
+        onAttachFile = null,
+        onPasteFile = null,
+        focusNode = null,
+        attachedFiles = const [],
+        forwardCount = 0,
+        forwardPreview = null,
+        onCancelForward = null,
+        onRemoveFile = _ignoreFile,
+        onAddFile = _ignoreFile,
+        isUploading = false,
+        hasFailedUploads = false,
+        isSending = false,
+        onRetryFile = null;
+
+  static void _ignoreTap() {}
+  static Future<void> _ignorePick() async {}
+  static void _ignoreFile(AttachedFile _) {}
 
   @override
   State<Composer> createState() => _ComposerState();
@@ -144,7 +174,7 @@ class _ComposerState extends State<Composer> {
                         maxLines: 1),
                   ),
                   builder: (_, value, child) =>
-                      value.text.isEmpty ? child! : const SizedBox.shrink(),
+                      _visuallyEmpty(value.text) ? child! : const SizedBox.shrink(),
                 ),
               ),
             ),
@@ -152,9 +182,25 @@ class _ComposerState extends State<Composer> {
         ],
       );
 
+  // A saved draft can consist entirely of whitespace or invisible separators.
+  // Neither should suppress the prompt. Do not rewrite meaningful draft text.
+  static final _invisible = RegExp(r'[\u200B-\u200D\u2060\uFEFF]');
+  static bool _visuallyEmpty(String? value) =>
+      value == null || value.replaceAll(_invisible, '').trim().isEmpty;
+
+  Widget _previewPlus(ColorScheme colors) => Material(
+        color: colors.surfaceContainerHighest.withValues(alpha: .78),
+        shape: const CircleBorder(),
+        child: SizedBox.square(
+          dimension: Composer.controlSize,
+          child: Icon(Icons.add, size: 24, color: colors.onSurfaceVariant),
+        ),
+      );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final preview = widget.isPreview;
     final visibleAttachedFiles = widget.attachedFiles
         .where((file) => file.path != '__FG__')
         .toList(growable: false);
@@ -277,8 +323,9 @@ class _ComposerState extends State<Composer> {
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                widget.leftButton ?? const SizedBox(width: 0),
-                if (widget.leftButton != null) const SizedBox(width: 8),
+                if (preview) _previewPlus(theme.colorScheme)
+                else if (widget.leftButton != null) widget.leftButton!,
+                if (preview || widget.leftButton != null) const SizedBox(width: 8),
                 Expanded(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
@@ -321,6 +368,22 @@ class _ComposerState extends State<Composer> {
                                   builder: (context, constraints) {
                                     final hintStyle = _hintStyle(
                                         context, constraints.maxWidth);
+                                    if (preview) {
+                                      final showHint = _visuallyEmpty(widget.previewText);
+                                      return SizedBox(
+                                        height: Composer.controlSize,
+                                        child: Align(
+                                          alignment: AlignmentDirectional.centerStart,
+                                          child: Text(
+                                            showHint ? _messageHint : widget.previewText!,
+                                            key: const ValueKey('chat-composer-visible-hint'),
+                                            style: showHint ? hintStyle : theme.textTheme.bodyMedium,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      );
+                                    }
                                     return _withCenteredHint(
                                         hintStyle,
                                         TextField(
@@ -395,7 +458,7 @@ class _ComposerState extends State<Composer> {
                           Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (widget.onAttachFile != null)
+                              if (preview || widget.onAttachFile != null)
                                 IconButton(
                                   icon: const Icon(Icons.attach_file_rounded),
                                   style: IconButton.styleFrom(
@@ -413,7 +476,7 @@ class _ComposerState extends State<Composer> {
                                 constraints: const BoxConstraints.tightFor(
                                     width: 44, height: Composer.controlSize),
                                 padding: EdgeInsets.zero,
-                                onPressed: widget.onPickImage,
+                                onPressed: preview ? null : widget.onPickImage,
                                 tooltip: 'Прикрепить изображение',
                               ),
                             ],
@@ -444,7 +507,7 @@ class _ComposerState extends State<Composer> {
                             ? Colors.grey
                             : Colors.white,
                       ),
-                      onPressed: (widget.isUploading ||
+                      onPressed: (preview || widget.isUploading ||
                               widget.isSending ||
                               widget.hasFailedUploads)
                           ? null

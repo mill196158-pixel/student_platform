@@ -37,7 +37,15 @@ void main() {
       final field = tester.widget<TextField>(find.byType(TextField));
       expect(field.decoration!.filled, isFalse);
       expect(field.decoration!.focusedBorder, InputBorder.none);
+      final paintedHint = find.byKey(const ValueKey('chat-composer-visible-hint'));
+      expect(paintedHint, findsOneWidget);
+      expect(tester.widget<Text>(paintedHint).data, 'Сообщение');
+      await tester.enterText(find.byType(TextField), ' \u200b \u2060 ');
+      await tester.pump();
+      expect(paintedHint, findsOneWidget);
       await tester.enterText(find.byType(TextField), 'Проверка');
+      await tester.pump();
+      expect(paintedHint, findsNothing);
       await tester.tap(find.byTooltip('Отправить'));
       expect(sent, 1);
       expect(tester.takeException(), isNull);

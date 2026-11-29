@@ -118,7 +118,7 @@ void main() {
       ),
     ));
     final before = tester.getRect(find.byKey(viewport));
-    expect(find.text('Подключение к чату…'), findsOneWidget);
+    expect(find.byTooltip('Подключение к чату…'), findsOneWidget);
     expect(find.byType(TextField).hitTestable(), findsNothing);
     await tester.tapAt(tester.getCenter(find.byType(TextField)));
     expect(input.hasFocus, isFalse);

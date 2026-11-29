@@ -252,7 +252,7 @@ class _ChatTabState extends State<ChatTab>
   bool _recheckSendOnReconnect = false;
   bool _chatRouteCurrent = true;
 
-  bool get _serverUnavailable => _connection?.value == false;
+  bool _serverUnavailable = false;
   bool get _hasComposerAccess => !widget.readOnly &&
       _sendAccess == TeamChatSendAccess.allowed && _draftCanEdit;
   bool get _canSend => _hasComposerAccess &&
@@ -364,9 +364,10 @@ class _ChatTabState extends State<ChatTab>
         );
       },
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || !_canSend) return;
 
     for (final m in deletable) {
+      if (!mounted || !_canSend) return;
       try {
         await context.read<TeamCubit>().removeMessage(m.id);
       } catch (_) {
@@ -394,6 +395,7 @@ class _ChatTabState extends State<ChatTab>
       context,
       initialText: m.text,
       onSave: (text) async {
+        if (!mounted || !_canSend) throw StateError('Chat is read-only');
         final updated =
             await context.read<TeamCubit>().editOwnMessage(m.id, text);
         if (updated == null) {
@@ -740,6 +742,7 @@ class _ChatTabState extends State<ChatTab>
     if (!identical(connection, _connection)) {
       _connection?.removeListener(_onConnectionChanged);
       _connection = connection;
+      _serverUnavailable = connection?.value == false;
       _connection?.addListener(_onConnectionChanged);
       if (_serverUnavailable) _pauseSendAccess();
     }
@@ -754,12 +757,16 @@ class _ChatTabState extends State<ChatTab>
     _sendAccessRequest++;
     _sendAccessLoading = false;
     _recheckSendOnReconnect = true;
+    _draftSaveTimer?.cancel();
     _composerFocus.unfocus();
   }
 
   void _onConnectionChanged() {
     if (!mounted) return;
+    final reachable = _connection?.value;
+    if (reachable != null) _serverUnavailable = !reachable;
     if (_serverUnavailable) _pauseSendAccess();
+    if (reachable == true) _draftWriter?.resumePersistence();
     setState(() {});
     _recheckAfterReconnect();
   }
@@ -959,7 +966,7 @@ class _ChatTabState extends State<ChatTab>
 
   // ➜ NEW: помощник для вызова RPC mark_read
   Future<void> _markReadSafely(String lastMsgId) async {
-    if (qaNoAutomaticWrites || !widget.isActive) return;
+    if (qaNoAutomaticWrites || !widget.isActive || _serverUnavailable) return;
     try {
       final cubit = context.read<TeamCubit>();
       final teamId = cubit.state.team.id;
@@ -967,7 +974,8 @@ class _ChatTabState extends State<ChatTab>
       final owner = captureChatReadOwner(context);
       if (owner == null || message == null || message.id != lastMsgId) return;
       final route = ModalRoute.of(context);
-      bool current() => mounted && widget.isActive && owner.current() &&
+      bool current() => mounted && widget.isActive && !_serverUnavailable &&
+          owner.current() &&
           !cubit.isClosed && cubit.state.team.id == teamId && (route?.isCurrent ?? true);
       Future<String>? chat;
       Future<String> resolveChat() => chat ??= _getChatIdForTeam(teamId);
@@ -1371,6 +1379,7 @@ class _ChatTabState extends State<ChatTab>
 
   // Функция добавления реакции - используется в ChatActions
   Future<void> _addReaction(String msgId, String emoji) async {
+    if (!mounted || !_canSend) return;
     // call RPC to toggle reaction; repository will update DB and realtime will sync
     try {
       safeDebugLog(
@@ -1387,6 +1396,7 @@ class _ChatTabState extends State<ChatTab>
 
   // Сохраняем черновик в глобальный кэш
   Future<void> _saveDraft() async {
+    if (_serverUnavailable || widget.readOnly) return;
     if (_currentChatId != null) {
       final owner = _draftOwner ?? _draftSeed?.confirm();
       if (owner == null) {
@@ -1448,6 +1458,7 @@ class _ChatTabState extends State<ChatTab>
     if (_draftOwner == null) owner.changes.addListener(_onDraftOwnerChanged);
     _draftOwner ??= owner;
     _draftWriter ??= AccountDraftWriter(_accountDraftStore, owner, _currentChatId!,
+        persistenceAllowed: () => !_serverUnavailable,
         onFailure: () {
           if (mounted) ScaffoldMessenger.maybeOf(context)?.showSnackBar(
             const SnackBar(content: Text('Не удалось сохранить черновик. Попробуйте ещё раз.')));
@@ -2667,6 +2678,7 @@ class _ChatTabState extends State<ChatTab>
         replyPreview: replyPreview,
         fallbackPosition: fallbackPosition,
         onReply: () {
+          if (!mounted || !_canSend) return;
           _replyTo = m;
           setState(() {});
           _draftRevision++;
@@ -2675,9 +2687,16 @@ class _ChatTabState extends State<ChatTab>
         onForward: () async {
           await _startForwardSelection(<Message>[m]);
         },
-        onTogglePin: () =>
-            context.read<TeamCubit>().pinMessage(m.id, !m.isPinned),
-        onDeleteIfAllowed: () => context.read<TeamCubit>().removeMessage(m.id),
+        onTogglePin: () async {
+          if (mounted && _canSend) {
+            await context.read<TeamCubit>().pinMessage(m.id, !m.isPinned);
+          }
+        },
+        onDeleteIfAllowed: () async {
+          if (mounted && _canSend) {
+            await context.read<TeamCubit>().removeMessage(m.id);
+          }
+        },
         onEditIfAllowed: _canEditMessage(m) ? () => _editMessage(m) : null,
         onReact: (emoji) => _addReaction(m.id, emoji),
         onSelect: () {
@@ -2691,6 +2710,7 @@ class _ChatTabState extends State<ChatTab>
   }
 
   Future<void> _handlePackageMenuAction(Message m, String action) async {
+    if (!_canSend && action != 'Скопировать' && action != 'Выбрать') return;
     switch (action) {
       case 'Ответить':
         setState(() => _replyTo = m);
