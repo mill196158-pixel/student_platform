@@ -131,8 +131,12 @@ class _ProfileScreenState extends State<ProfileScreen>
       return;
     }
     _onlineOwner = _sb.auth.currentUser?.id;
-    _authChanges =
-        _sb.auth.onAuthStateChange.listen((_) => _onOnlineOwnerChanged());
+    _authChanges = _sb.auth.onAuthStateChange.listen(
+      (_) => _onOnlineOwnerChanged(),
+      // Session/admission owners handle auth errors. This subscriber only
+      // synchronizes the displayed owner and must not emit an uncaught error.
+      onError: (Object _, StackTrace __) => _onOnlineOwnerChanged(),
+    );
     WidgetsBinding.instance.addObserver(this);
     // слушаем активность от родителя
     widget.activeListenable?.addListener(_onActiveChanged);
