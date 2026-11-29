@@ -50,12 +50,20 @@ class _Loopback extends http.BaseClient {
   final http.Client inner =
       IOClient(_Sockets().createHttpClient(null)..findProxy = (_) => 'DIRECT');
   final requests = <String>[];
+  final chatPageBodies = <Map<String, dynamic>>[];
+  Completer<void>? chatPageGate;
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     if (request.url.origin != 'http://127.0.0.1:55321')
       throw StateError('Only local Supabase is allowed');
     requests.add(request.url.path);
     if (offline) throw const SocketException('Offline phase');
+    if (request.url.path == '/rest/v1/rpc/get_chat_messages_page' &&
+        chatPageGate != null) {
+      chatPageBodies.add(
+          jsonDecode((request as http.Request).body) as Map<String, dynamic>);
+      await chatPageGate!.future;
+    }
     return inner.send(request);
   }
 
@@ -67,6 +75,10 @@ void main() {
   final storage = Platform.environment['STUDENT_RESTART_STORAGE'];
   final offline = Platform.environment['STUDENT_RESTART_PHASE'] == 'offline';
   final clean = Platform.environment['STUDENT_RESTART_PHASE'] == 'clean-device';
+  final onlineRestart =
+      Platform.environment['STUDENT_RESTART_PHASE'] == 'online-restart';
+  final enableOnlineRestart =
+      Platform.environment['STUDENT_ONLINE_RESTART_PROBE'] == '1';
   if (storage != null) {
     LiveTestWidgetsFlutterBinding().framePolicy =
         LiveTestWidgetsFlutterBindingFramePolicy.onlyPumps;
@@ -86,7 +98,7 @@ void main() {
       expect(File('$storage/history.db').existsSync(), isFalse);
     }
     final transport = _Loopback(offline);
-    if (ids['drafts'] == true) {
+    if (ids['drafts'] == true || enableOnlineRestart) {
       SharedPreferencesStorePlatform.instance = SharedPreferencesWindows()
         ..pathProvider = _DraftDirectory(storage!);
     } else {
@@ -117,7 +129,7 @@ void main() {
         authOptions: const FlutterAuthClientOptions(
             autoRefreshToken: false, detectSessionInUri: false)));
     final auth = Supabase.instance.client.auth;
-    if (offline) {
+    if (offline || onlineRestart) {
       await tester
           .runAsync(() => auth.recoverSession(sessionFile.readAsStringSync()));
     } else {
@@ -323,6 +335,54 @@ void main() {
     await wait(action);
     await tester.ensureVisible(action.first);
     await tester.tap(action.first);
+    if (onlineRestart) {
+      final release = Completer<void>();
+      transport.chatPageGate = release;
+      final chat = find.byType(TeamDetailsScreen);
+      final empty = find.descendant(
+          of: chat, matching: find.text('Сообщений пока нет'));
+      final saved = find.descendant(
+          of: chat,
+          matching: find.textContaining(RegExp(r'^Sequence \d+$'))).hitTestable();
+      try {
+        for (var frame = 0; frame < 180; frame++) {
+          await tester.pump(const Duration(milliseconds: 20));
+          expect(empty, findsNothing, reason: 'False empty at frame $frame');
+          if (saved.evaluate().isNotEmpty && transport.chatPageBodies.isNotEmpty) {
+            break;
+          }
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        }
+        expect(saved, findsWidgets,
+            reason: 'Local history must render with the server page still held');
+        expect(transport.chatPageBodies, [{
+          'p_chat_id': ids['chat'],
+          'p_limit': 100,
+        }], reason: 'One latest page; no repeated or paginated full history');
+      } finally {
+        release.complete();
+      }
+      final cubit = tester.element(find.byType(ChatTab)).read<TeamCubit>();
+      for (var frame = 0; frame < 180 && cubit.state.chatRefreshing; frame++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(empty, findsNothing, reason: 'False empty during reconciliation');
+        expect(saved, findsWidgets);
+      }
+      expect(cubit.state.chatRefreshing, isFalse);
+      expect(transport.chatPageBodies, hasLength(1));
+      print('PASS cold online process rendered Windows cache before a single latest-page response; pid=$pid');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      ProjectChatServerCache.qaInstance = null;
+      await tester.runAsync(() => db.close());
+      caps.dispose();
+      await Supabase.instance.dispose();
+      transport.close();
+      return;
+    }
     await wait(find.byType(TeamDetailsScreen));
     if (ids['drafts'] == true) {
       Future<void> checkDraft(String id, String value) async {

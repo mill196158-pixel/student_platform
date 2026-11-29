@@ -2,7 +2,8 @@
 
 Usage: python scripts/qa_local_online_subject_chat.py --fresh --file-origin
 Use --push-same, --switch, --ui-paging, --paging, --restart, --ack-crash,
---clean-device, --drafts or --events for the other journeys. Accepts an existing local QA config
+--clean-device, --drafts or --events for the other journeys. Add --online-restart-probe
+to --restart on Windows to hold the server page during a third process launch. Accepts an existing local QA config
 instead of --fresh. Prepare the public chat fixture before starting; --events
 also needs the scoped Realtime publication from qa_local_dm_messages.dm_schema.
 """
@@ -175,6 +176,9 @@ def main():
         if peer == identity:
             raise ValueError("Real-time editing needs two distinct synthetic students")
         ids.update(events=True, eventEdit=str(uuid4()), eventDelete=str(uuid4()))
+    online_restart_probe = "--online-restart-probe" in sys.argv[2:]
+    if online_restart_probe and (os.name != "nt" or set(sys.argv[2:]) != {"--restart", "--online-restart-probe"}):
+        raise ValueError("Use --restart --online-restart-probe on Windows")
     if "--ack" in sys.argv[2:] or "--ack-crash" in sys.argv[2:]:
         ids["ack"] = True
         ids["crash"] = "--ack-crash" in sys.argv[2:]
@@ -274,7 +278,11 @@ def main():
                 TemporaryDirectory(prefix="history-", dir=run_dir) as directory,
             ):
                 env["STUDENT_RESTART_STORAGE"] = directory
-                for phase in (("clean-device",) if "--clean-device" in sys.argv else ("online", "offline")):
+                phases = ("clean-device",) if "--clean-device" in sys.argv else ("online", "offline")
+                if online_restart_probe:
+                    env["STUDENT_ONLINE_RESTART_PROBE"] = "1"
+                    phases += ("online-restart",)
+                for phase in phases:
                     env["STUDENT_RESTART_PHASE"] = phase
                     result = subprocess.call([flutter, "test", "--no-pub", "--reporter=expanded",
                         "--dart-define=SUPABASE_URL=http://127.0.0.1:55321",
