@@ -26,7 +26,9 @@ import 'package:student_platform/src/themes/themes.dart';
 import 'package:student_platform/src/ui/chats/core/cached_chat_composer.dart';
 import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_gate.dart';
+import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
 import 'package:student_platform/src/ui/info/info_screen.dart';
+import 'package:student_platform/src/ui/navigation/cached_team_chat_directory.dart';
 import 'package:student_platform/src/ui/learning/team_details_screen.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat_tab.dart';
 import 'package:student_platform/src/ui/learning/models/team.dart';
@@ -155,15 +157,10 @@ void main() {
             caps.beginAuthorization(scope.capture()!)!),
         isTrue);
     final start = Stopwatch()..start();
-    await tester.pumpWidget(AuthSessionScopeHost(
+    Future<void> mount(Widget home) => tester.pumpWidget(AuthSessionScopeHost(
         createScope: () => scope,
         child: MaterialApp(
-            theme: AppTheme.light().data,
-            home: clean
-                ? const SizedBox()
-                : offline
-                    ? InfoScreen(cachedStore: store, cachedCapabilities: caps)
-                    : const InfoScreen())));
+            key: ObjectKey(home), theme: AppTheme.light().data, home: home)));
     Future<void> wait(Finder finder) async {
       for (var t = 0; t < 180 && finder.evaluate().isEmpty; t++) {
         await tester.runAsync(
@@ -172,6 +169,50 @@ void main() {
       }
       expect(finder, findsWidgets);
     }
+
+    final subjectTitle = 'QA subject ${(ids['offering'] as String).substring(0, 8)}';
+    final primaryHistory = !clean &&
+        ids['drafts'] != true && ids['events'] != true && ids['ack'] != true;
+    if (offline && primaryHistory) {
+      Future<void> openSavedEntry(String label, Widget home) async {
+        await mount(home);
+        final tile = find.text(subjectTitle).hitTestable();
+        await wait(tile);
+        await tester.tap(tile);
+        final screen = find.byType(TeamDetailsScreen);
+        final empty = find.descendant(
+            of: screen, matching: find.text('Сообщений пока нет'));
+        final saved = find.descendant(
+            of: screen,
+            matching: find.textContaining(RegExp(r'^Sequence \d+$')))
+            .hitTestable();
+        for (var frame = 0; frame < 180; frame++) {
+          await tester.pump(const Duration(milliseconds: 20));
+          expect(empty, findsNothing, reason: '$label: false empty at frame $frame');
+          if (saved.evaluate().isNotEmpty) break;
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        }
+        expect(saved, findsWidgets);
+        expect(tester.widget<TeamDetailsScreen>(screen).team.id, ids['team']);
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(empty, findsNothing);
+        expect(saved, findsWidgets);
+        expect(transport.requests, isEmpty);
+        print('PASS $label opens saved group history without false empty or HTTP; pid=$pid');
+      }
+
+      // Teams is the first chat route entered in the second OS process.
+      await openSavedEntry('Teams', CachedTeamChatDirectory(
+          store: store, capabilities: caps, subjectsOnly: false));
+      await openSavedEntry('Messages',
+          MyChatsScreen(cachedStore: store, cachedCapabilities: caps));
+    }
+    await mount(clean
+        ? const SizedBox()
+        : offline
+            ? InfoScreen(cachedStore: store, cachedCapabilities: caps)
+            : const InfoScreen());
 
     Future<void> openDirect(String role, bool cached) async {
       final team = Team(
@@ -468,6 +509,22 @@ void main() {
             contains('/rest/v1/rpc/get_chat_messages_page'));
         print(
             'PASS online real materials and 120-message server history, reached 59, 60, 61 in ${start.elapsedMilliseconds} ms; pid=$pid');
+        // The minimal local RPC projects only the server-confirmed chat/team
+        // IDs. Supply the remaining presentation fields from the QA manifest.
+        await tester.runAsync(() async {
+          final rows = await Supabase.instance.client.rpc('get_my_chat_summaries') as List;
+          final row = rows.singleWhere((r) => r['chat_id'] == ids['chat']);
+          expect(row['team_id'], ids['team']);
+          expect(row['chat_type'], 'team_main');
+          final ticket = await store.begin(ProjectChatServerCache.summaryChatKey);
+          expect(await store.saveSummaries(ticket!, [{
+            'team': {'id': row['team_id'], 'name': subjectTitle,
+              'teacher': '', 'groupCode': '', 'icon': '', 'kind': 'subject'},
+            'title': subjectTitle,
+            'chatId': row['chat_id'], 'isDm': false,
+            'unread': 0, 'pinned': false, 'muted': false,
+          }]), isTrue);
+        });
       }
       Future<void> back() async {
         await tester.binding.handlePopRoute();
