@@ -14,7 +14,6 @@ class StudentProfileScreenPreview extends StatelessWidget {
     required this.groupLabel,
     this.universityLabel,
     this.statusLabel,
-    this.connectionLabel,
     this.guest = false,
     this.footer,
     this.avatarBytes,
@@ -46,8 +45,8 @@ class StudentProfileScreenPreview extends StatelessWidget {
   final String displayName;
   final String groupLabel;
   final String? universityLabel;
+  /// An empty label reserves space while the connection is being confirmed.
   final String? statusLabel;
-  final String? connectionLabel;
   final Uint8List? avatarBytes;
   final String? avatarUrl;
   final ImageProvider? avatarImage;
@@ -104,7 +103,6 @@ class StudentProfileScreenPreview extends StatelessWidget {
               groupLabel: groupLabel,
               universityLabel: universityLabel,
               statusLabel: statusLabel,
-              connectionLabel: connectionLabel,
               avatarBytes: avatarBytes,
               avatarUrl: avatarUrl,
               avatarImage: avatarImage,
@@ -286,7 +284,6 @@ class _SoftHeader extends StatelessWidget {
     required this.groupLabel,
     this.universityLabel,
     this.statusLabel,
-    this.connectionLabel,
     this.avatarBytes,
     this.avatarUrl,
     this.avatarImage,
@@ -297,16 +294,17 @@ class _SoftHeader extends StatelessWidget {
   final String groupLabel;
   final String? universityLabel;
   final String? statusLabel;
-  final String? connectionLabel;
   final Uint8List? avatarBytes;
   final String? avatarUrl;
   final ImageProvider? avatarImage;
 
   @override
   Widget build(BuildContext context) {
-    final text = Theme.of(context).textTheme;
+    final theme = Theme.of(context);
+    final text = theme.textTheme;
     final uni = universityLabel?.trim() ?? '';
     final group = groupLabel.trim();
+    final status = statusLabel?.trim();
     final subtitle = [
       if (uni.isNotEmpty) uni,
       if (group.isNotEmpty) 'группа $group',
@@ -357,24 +355,28 @@ class _SoftHeader extends StatelessWidget {
           ),
           textAlign: TextAlign.center,
         ),
-        if (connectionLabel != null) ...[
+        if (status != null) ...[
           const SizedBox(height: 6),
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              connectionLabel!.isEmpty ? ' ' : connectionLabel!,
-              style: text.bodyLarge,
-              textAlign: TextAlign.center,
-              maxLines: 1,
+          Opacity(
+            opacity: status.isEmpty ? 0 : 1,
+            child: Semantics(
+              liveRegion: true,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.secondaryContainer,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                  child: Text(
+                    status.isEmpty ? ' ' : status,
+                    style: text.bodyLarge?.copyWith(
+                        color: theme.colorScheme.onSecondaryContainer),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
             ),
-          ),
-        ],
-        if (statusLabel != null && statusLabel!.trim().isNotEmpty) ...[
-          const SizedBox(height: 6),
-          Text(
-            statusLabel!.trim(),
-            style: text.bodyLarge,
-            textAlign: TextAlign.center,
           ),
         ],
       ],

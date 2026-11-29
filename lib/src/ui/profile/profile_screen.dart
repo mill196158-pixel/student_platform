@@ -466,7 +466,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     }
     _profileScope = AuthSessionScopeHost.maybeOf(context);
     _onOnlineOwnerChanged();
-    _startWatchingConnection();
+    _syncConnectionWatcher();
     final route = ModalRoute.of(context);
     if (route is PageRoute) {
       routeObserver.subscribe(this, route);
@@ -484,6 +484,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     widget.activeListenable?.removeListener(_onActiveChanged);
     routeObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
+    _stopWatchingConnection();
     _stopPolling();
     _feedExpiryTimer?.cancel();
     super.dispose();
@@ -493,12 +494,14 @@ class _ProfileScreenState extends State<ProfileScreen>
   @override
   void didPush() {
     debugPrint('${_ts()} [Profile] didPush -> start polling');
+    _syncConnectionWatcher();
     _onActiveChanged();
   }
 
   @override
   void didPopNext() {
     debugPrint('${_ts()} [Profile] didPopNext -> resume polling');
+    _syncConnectionWatcher();
     _onActiveChanged();
   }
 
@@ -506,6 +509,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   void didPushNext() {
     debugPrint('${_ts()} [Profile] didPushNext -> stop polling');
     _wasVisible = false;
+    _stopWatchingConnection();
     _stopPolling();
   }
 
@@ -513,6 +517,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   void didPop() {
     debugPrint('${_ts()} [Profile] didPop -> stop polling');
     _wasVisible = false;
+    _stopWatchingConnection();
     _stopPolling();
   }
 
@@ -521,12 +526,15 @@ class _ProfileScreenState extends State<ProfileScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_cacheOnly || _boundaryInvalidated) return;
     if (state == AppLifecycleState.resumed) {
+      _syncConnectionWatcher();
+      if (_watchingConnection) unawaited(_connection?.refresh());
+      setState(() {});
       _onActiveChanged();
-    } else if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused) {
+    } else {
       debugPrint(
-          '${_ts()} [Profile] lifecycle -> paused/inactive (stop polling)');
+          '${_ts()} [Profile] lifecycle -> $state (stop polling)');
       _wasVisible = false;
+      _stopWatchingConnection();
       _stopPolling();
     }
   }
@@ -589,6 +597,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     _feedLoadGeneration++;
     _feedRefresh = null;
     _recordedFeedImpressions.clear();
+    _stopWatchingConnection();
     _stopPolling();
     setState(() {
       _user = null;
@@ -598,6 +607,7 @@ class _ProfileScreenState extends State<ProfileScreen>
       _loading = owner != null;
     });
     if (owner != null) {
+      _syncConnectionWatcher();
       unawaited(_warmLocalHeader());
       if (widget.activeListenable?.value == false) unawaited(_refreshFeed());
       if (_wasVisible) {
@@ -715,7 +725,6 @@ class _ProfileScreenState extends State<ProfileScreen>
   void _startPolling() {
     final owner = _onlineOwner;
     if (owner == null || !_isOnlineProfileCurrent(owner, _onlineProfileGeneration)) return;
-    _startWatchingConnection();
     if (_pollTimer != null) return; // уже запущен
     _pollTimer = Timer.periodic(_pollEvery, (_) {
       debugPrint('${_ts()} [Profile] tick');
@@ -725,19 +734,25 @@ class _ProfileScreenState extends State<ProfileScreen>
   }
 
   void _stopPolling() {
-    _stopWatchingConnection();
     _pollTimer?.cancel();
     _pollTimer = null;
   }
 
-  void _startWatchingConnection() {
+  void _syncConnectionWatcher() {
     final owner = _onlineOwner;
     final connection = _connection;
-    if (_watchingConnection ||
-        connection == null ||
-        !_wasVisible ||
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (connection == null ||
         owner == null ||
-        !_isOnlineProfileCurrent(owner, _onlineProfileGeneration)) return;
+        !_isOnlineProfileCurrent(owner, _onlineProfileGeneration) ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+        ModalRoute.isCurrentOf(context) == false) {
+      _stopWatchingConnection();
+      return;
+    }
+    if (_watchingConnection) return;
+    // The workspace remains mounted on tab changes. Keep reachability current
+    // while other tabs are shown, without polling profile data offstage.
     _watchingConnection = true;
     connection.addListener(_onConnectionChanged);
   }
@@ -1020,6 +1035,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     _feedLoadGeneration++;
     _feedExpiryTimer?.cancel();
     _feed = const ProfileFeedLoadResult(intentionallyEmpty: true);
+    _stopWatchingConnection();
     _stopPolling();
     _cachedProfileGeneration++;
     _user = null;
@@ -1214,8 +1230,7 @@ class _ProfileScreenState extends State<ProfileScreen>
           displayName: name.isEmpty ? 'Студент' : name,
           groupLabel: (u['group_name'] ?? '').toString(),
           universityLabel: (u['university'] ?? '').toString(),
-          statusLabel: _customStatusLabel(u['status']),
-          connectionLabel: 'Офлайн',
+          statusLabel: _customStatusLabel(u['status']) ?? 'Офлайн',
           avatarBytes: _cachedAvatar,
           feedCards: canShowFeed ? _visibleFeedCards : const [],
           onFeedTap: (_) => _explainOfflineProfileAction(),
@@ -1346,8 +1361,8 @@ class _ProfileScreenState extends State<ProfileScreen>
             displayName: fullName.isEmpty ? 'Без имени' : fullName,
             groupLabel: group,
             universityLabel: uni.isEmpty ? null : uni,
-            statusLabel: _customStatusLabel(u?['status']),
-            connectionLabel: profileIsCurrent ? _connectionLabel : null,
+            statusLabel: _customStatusLabel(u?['status']) ??
+                (profileIsCurrent ? _connectionLabel : null),
             avatarImage: u == null ? null : _onlineAvatar,
             messagesBadge: _unreadTotal,
             friendsBadge: _requestsCount,
