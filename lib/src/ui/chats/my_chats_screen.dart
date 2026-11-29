@@ -708,6 +708,9 @@ class _MyChatsScreenState extends State<MyChatsScreen>
     final chatId = c.chatId;
     if (chatId == null || chatId.isEmpty || !c.isDm) return;
 
+    final scope = AuthSessionScopeHost.maybeRead(context);
+    final owner = scope?.capture();
+    if (scope == null || owner == null) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -730,11 +733,12 @@ class _MyChatsScreenState extends State<MyChatsScreen>
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (!mounted || confirmed != true || !scope.isCurrent(owner)) return;
 
     try {
-      await ChatArchiveApi.hidePersonalChatForMe(chatId: chatId);
-      if (!mounted) return;
+      await ChatArchiveApi.hidePersonalChatForMe(
+          chatId: chatId, scope: scope, owner: owner);
+      if (!mounted || !scope.isCurrent(owner)) return;
       _safeSetState(() {
         _all.removeWhere((e) => e.chatId == chatId);
         _applyFilter();

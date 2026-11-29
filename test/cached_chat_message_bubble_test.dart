@@ -1,19 +1,169 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:student_platform/src/config/supabase_config.dart';
+import 'package:student_platform/src/core/auth_session_scope.dart';
+import 'package:student_platform/src/core/session_capabilities.dart';
 import 'package:student_platform/src/ui/chats/core/cached_chat_message_bubble.dart';
 import 'package:student_platform/src/ui/chats/core/dm_chat_service.dart';
+import 'package:student_platform/src/ui/chats/core/forward_author_proof_cache.dart';
 import 'package:student_platform/src/ui/chats/core/forward_payload.dart';
+import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
+import 'package:student_platform/src/ui/chats/core/scoped_forward_author_resolver.dart';
 import 'package:student_platform/src/ui/learning/models/message.dart';
 import 'package:student_platform/src/ui/learning/models/chat_file.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'forward_author_label_test.dart' show boundSession, forwardProofTestFile;
 
 class _Service implements DmChatService {
   @override
   String get currentUserId => 'owner';
   @override
+  bool get canReadCached => true;
+  @override
   dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
 }
 
+class _ForwardSnapshot implements ProjectChatServerCache {
+  _ForwardSnapshot(this.scope);
+  @override
+  final AuthSessionScope scope;
+  @override
+  String get project => SupabaseConfig.url;
+  final readResult = Completer<List<Message>?>();
+  var reads = 0;
+  @override
+  Future<List<Message>?> read(String chat, SessionCapabilities caps) {
+    reads++;
+    return readResult.future;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
+  testWidgets(
+      'cached nested outer author is stable on the first rendered frame',
+      (tester) async {
+    final file = forwardProofTestFile();
+    final events = StreamController<AuthState>.broadcast(sync: true);
+    final session =
+        boundSession('owner', '11111111-1111-4111-8111-111111111111');
+    final scope = AuthSessionScope(
+        currentSession: () => session, authEvents: events.stream);
+    events.add(AuthState(AuthChangeEvent.initialSession, session));
+    final owner = scope.capture()!;
+    final caps = SessionCapabilities(scope);
+    expect(
+        caps.grant(
+            SessionCapabilityMode.cacheOnly, caps.beginAuthorization(owner)!),
+        isTrue);
+    final store = _ForwardSnapshot(scope);
+    String key(String chat, String message, String author) =>
+        ForwardAuthorProofCache.sourceKey(
+            scope: scope,
+            owner: owner,
+            project: store.project,
+            chatId: chat,
+            messageId: message,
+            authorId: author)!;
+    final outerKey = key('outer-chat', 'outer-id', 'outer-author');
+    final innerKey = key('inner-chat', 'inner-id', 'inner-author');
+    final cold = ForwardAuthorProofCache(storageFile: file);
+    await tester.runAsync(() async {
+      final old = ForwardAuthorProofCache(storageFile: file);
+      await old.initialize();
+      for (final (key, name) in [
+        (outerKey, 'Проверенный внешний автор'),
+        (innerKey, 'Проверенный вложенный автор'),
+      ]) {
+        final check = old.beginCheck(key);
+        await old.remember(key, name, check);
+        old.endCheck(key, check);
+      }
+      old.dispose();
+      await cold.initialize();
+    });
+    final resolver = ScopedForwardAuthorResolver(
+        store: store, capabilities: caps, debugProofs: cold);
+    final fixtureTime = DateTime.utc(2026);
+    final inner = ForwardPayload(fromChatId: 'inner-chat', items: [
+      ForwardItem(
+          messageId: 'inner-id',
+          authorId: 'inner-author',
+          authorName: 'Студент',
+          at: fixtureTime,
+          text: 'Вложенный текст',
+          files: const []),
+    ]);
+    Widget bubble(String originalId) {
+      final payload = ForwardPayload(fromChatId: 'outer-chat', items: [
+        ForwardItem(
+            messageId: originalId,
+            authorId: 'outer-author',
+            authorName: 'Студент',
+            at: fixtureTime,
+            text: inner.encodeForText(),
+            files: const []),
+      ]);
+      return MaterialApp(
+          home: Scaffold(
+              body: CachedChatMessageBubble(
+        message: Message(
+            id: 'forward-destination',
+            chatId: 'destination',
+            authorId: 'sender',
+            authorLogin: '',
+            authorName: '',
+            text: payload.encodeForText(),
+            at: fixtureTime),
+        service: _Service(),
+        showAuthor: false,
+        authorResolver: resolver,
+      )));
+    }
+
+    final verifiedOuter = find.text('Проверенный внешний автор');
+    final verifiedInner =
+        find.text('Проверенный вложенный автор: Вложенный текст');
+    final neutral = find.byIcon(Icons.person_outline_rounded);
+    await tester.pumpWidget(bubble('outer-id'));
+    expect(verifiedOuter, findsOneWidget);
+    expect(verifiedInner, findsOneWidget);
+    expect(neutral, findsNothing);
+    expect(store.reads, 0);
+    final innerTop = tester.getTopLeft(verifiedInner).dy;
+    await tester.pumpWidget(bubble('unknown-outer'));
+    expect(verifiedOuter, findsNothing);
+    expect(verifiedInner, findsOneWidget);
+    expect(neutral, findsOneWidget);
+    expect(find.textContaining('Студент'), findsNothing);
+    expect(tester.getTopLeft(verifiedInner).dy, innerTop);
+    store.readResult.complete(null);
+    await tester.pumpWidget(bubble('outer-id'));
+    final denied = cold.beginCheck(outerKey);
+    await tester.runAsync(() => cold.deny(outerKey, denied));
+    await tester.pump();
+    expect(verifiedOuter, findsNothing);
+    expect(neutral, findsOneWidget);
+    expect(
+        await resolver.resolve(
+            sourceChatId: 'outer-chat',
+            messageId: 'outer-id',
+            authorId: 'outer-author'),
+        isNull);
+    expect(verifiedInner, findsOneWidget);
+    expect(tester.getTopLeft(verifiedInner).dy, innerTop);
+    await tester.pumpWidget(const SizedBox.shrink());
+    cold.dispose();
+    caps.dispose();
+    scope.dispose();
+    await events.close();
+  });
+
   testWidgets(
       'local bubble renders author, time, reactions and forward without network',
       (tester) async {

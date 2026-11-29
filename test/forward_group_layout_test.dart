@@ -192,6 +192,22 @@ void main() {
           case '/rest/v1/messages':
             expect(request.url.queryParameters['chat_id'], 'eq.original-chat');
             expect(request.url.queryParameters['id'], 'eq.inner-message');
+            expect(request.url.queryParameters['select'],
+                'id,chat_id,author_id,created_at');
+            result = [
+              {
+                'id': 'inner-message',
+                'chat_id': 'original-chat',
+                'author_id': 'inner-author',
+                'created_at': '2026-11-28T13:00:00Z',
+              }
+            ];
+          case '/rest/v1/rpc/get_chat_messages_page':
+            expect(jsonDecode(request.body), {
+              'p_chat_id': 'original-chat',
+              'p_limit': 1,
+              'p_before_at': '2026-11-28T13:00:00.000001Z',
+            });
             requested.complete();
             await response.future;
             result = [
@@ -202,12 +218,13 @@ void main() {
                 'author_login': 'fixture',
                 'author_name': realName,
                 'author_avatar_url': 'unused-avatar',
-                'body': 'Текст вложенной пересылки',
+                'text': 'Текст вложенной пересылки',
+                'type': 'text',
+                'has_more': false,
+                'attachments': <Object>[],
                 'created_at': '2026-11-28T13:00:00Z',
               }
             ];
-          case '/rest/v1/chat_files':
-            result = [];
           default:
             throw StateError('Unexpected local mock request: ${request.url.path}');
         }
@@ -264,6 +281,7 @@ void main() {
     await tester.pump();
     expect(requested.isCompleted, isTrue);
     expect(find.textContaining('Студент'), findsNothing);
+    expect(find.byIcon(Icons.person_outline_rounded), findsOneWidget);
     expect(find.text('Первый автор'), findsOneWidget);
     final body = find.text('Текст вложенной пересылки');
     final pdf = find.text('Расчёт.pdf');

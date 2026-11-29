@@ -266,7 +266,8 @@ class _ForwardItem extends StatelessWidget {
     final srcId = (map['id'] ?? '').toString();
     final authorId = (map['aid'] ?? '').toString();
     final author = (map['a'] ?? '').toString();
-    final recoveringLegacyAuthor = ForwardPayload.hasLegacyAuthorFallback(author);
+    final recoveringLegacyAuthor =
+        author.trim().isEmpty || ForwardPayload.hasLegacyAuthorFallback(author);
     final ava = (map['ava'] ?? '').toString();
     final timeStr = (map['t'] ?? '').toString();
     final atIso = (map['at'] ?? '').toString();
@@ -297,17 +298,25 @@ class _ForwardItem extends StatelessWidget {
               storedName: author,
               builder: (context, resolvedAuthor) => Row(
                     children: [
-                      InkWell(
-                        onTap: authorId.isNotEmpty
-                            ? () => Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                      builder: (_) => FriendProfileScreen(
-                                          userId: authorId)),
-                                )
-                            : null,
-                        child:
-                            ProfileAvatar(name: resolvedAuthor, imageUrl: ava),
-                      ),
+                      if (resolvedAuthor.isEmpty)
+                        const CircleAvatar(
+                          radius: 14,
+                          child: Icon(Icons.person_outline_rounded, size: 16),
+                        )
+                      else
+                        InkWell(
+                          onTap: authorId.isNotEmpty
+                              ? () => Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                        builder: (_) => FriendProfileScreen(
+                                            userId: authorId)),
+                                  )
+                              : null,
+                          child: ProfileAvatar(
+                            name: resolvedAuthor,
+                            imageUrl: recoveringLegacyAuthor ? '' : ava,
+                          ),
+                        ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(

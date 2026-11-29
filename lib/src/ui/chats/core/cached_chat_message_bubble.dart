@@ -11,6 +11,7 @@ import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dar
 import 'package:student_platform/src/ui/learning/models/message.dart';
 import 'package:student_platform/src/ui/learning/models/chat_file.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/message_bubble.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/profile_avatar.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/file_message_bubble.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/reaction_overlay_scope.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/models/chat_card_envelope.dart';
@@ -45,9 +46,15 @@ class CachedChatMessageBubble extends StatelessWidget {
   Widget _buildBody(BuildContext context,
       Map<(String, String, String), ScopedForwardAuthor> names,
       Map<(String, String, String, String), ScopedForwardFile> files) {
+    String? verifiedAuthor((String, String, String) key) {
+      final verified = authorResolver?.peek(
+          sourceChatId: key.$1, messageId: key.$2, authorId: key.$3) ?? names[key];
+      return verified?.isCurrent == true ? verified!.name.trim() : null;
+    }
+
     String shownAuthor((String, String, String) key, String saved) {
-      final verified = names[key];
-      if (verified?.isCurrent == true) return verified!.name.trim();
+      final verified = verifiedAuthor(key);
+      if (verified != null) return verified;
       final value = saved.trim();
       if (ForwardPayload.hasLegacyAuthorFallback(value)) return '';
       return authorResolver != null && value.isNotEmpty
@@ -60,6 +67,7 @@ class CachedChatMessageBubble extends StatelessWidget {
     final sourceReceipts = <String, ScopedForwardFile>{};
     var remainingItems = 30;
     var remainingFiles = 30;
+    final nestedHeaders = <int, String?>{};
     bool addFile(String chat, String messageId, String? id, String url, String name, List<String> lines) {
       final candidates = canonical.where((f) => id != null && id.isNotEmpty && f.id == id).toList();
       final urlMatches = canonical.where((f) => f.fileUrl == url).toList();
@@ -91,6 +99,11 @@ class CachedChatMessageBubble extends StatelessWidget {
         if (remainingItems-- <= 0) break;
         final nested = depth < 3 ? ForwardPayload.tryParse(item.text) : null;
         if (nested != null) {
+          if (authorResolver != null) {
+            nestedHeaders[lines.length] = verifiedAuthor(
+                (payload.fromChatId, item.messageId, item.authorId));
+            lines.add('');
+          }
           addEmbedded(nested, lines, depth + 1);
         } else {
           final body = ForwardPayload.displayText(item.text);
@@ -105,10 +118,12 @@ class CachedChatMessageBubble extends StatelessWidget {
       }
     }
     var text = ChatCardPreview.forPreview(message);
+    List<String>? structuredLines;
     if (embedded != null) {
       final lines = <String>['Пересланные сообщения'];
       addEmbedded(embedded, lines, 0);
       text = lines.join('\n');
+      if (nestedHeaders.isNotEmpty) structuredLines = lines;
     } else if (message.type == MessageType.forward && message.forward != null) {
       final lines = <String>['Пересланные сообщения'];
       for (final item in message.forward!.items.take(30)) {
@@ -154,6 +169,19 @@ class CachedChatMessageBubble extends StatelessWidget {
         reserveAvatarSpace: displayAuthor,
         showAuthorLine: displayAuthor,
         localOnlyUserId: service.currentUserId,
+        localOnlyForwardContent: structuredLines == null ? null : (style) {
+          final lines = structuredLines!;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var i = 0; i < lines.length; i++)
+                if (nestedHeaders.containsKey(i))
+                  _CachedForwardAuthorHeader(name: nestedHeaders[i], style: style)
+                else
+                  Text(lines[i], style: style),
+            ],
+          );
+        },
         localOnlyAttachmentBuilder: (file) =>
             kDebugMode && debugForwardAttachmentBuilder != null
                 ? debugForwardAttachmentBuilder!(file)
@@ -189,6 +217,32 @@ class CachedChatMessageBubble extends StatelessWidget {
     }
     return CachedChatAttachment(file: file, service: service,
       sourceIsCurrent: current, sourceChanges: ProjectChatServerCache.snapshotChanges);
+  }
+}
+
+class _CachedForwardAuthorHeader extends StatelessWidget {
+  const _CachedForwardAuthorHeader({required this.name, required this.style});
+  final String? name;
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = name;
+    return SizedBox(
+      height: MediaQuery.textScalerOf(context).scale(20),
+      child: Row(children: [
+        SizedBox.square(dimension: 18,
+          child: label == null
+              ? Icon(Icons.person_outline_rounded, size: 16, color: style.color)
+              : ProfileAvatar(name: label, imageUrl: '', radius: 9)),
+        if (label != null) ...[
+          const SizedBox(width: 6),
+          Flexible(child: Text(label, maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style.copyWith(fontWeight: FontWeight.w700))),
+        ],
+      ]),
+    );
   }
 }
 
@@ -286,7 +340,10 @@ class _ScopedForwardNamesState extends State<_ScopedForwardNames> {
 
   @override void dispose() { ProjectChatServerCache.snapshotChanges.removeListener(_snapshotChanged); _revision++; super.dispose(); }
   @override Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.resolver.capabilities,
+    listenable: Listenable.merge([
+      widget.resolver.capabilities,
+      widget.resolver.proofs,
+    ]),
     builder: (context, _) => widget.service.canReadCached
         ? widget.builder(context, _names, _files)
         : const SizedBox.shrink());

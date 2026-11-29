@@ -660,6 +660,69 @@ class DmApi {
     } catch (_) {}
   }
 
+  static bool _isForwardSourceDenial(Object error) =>
+      error is PostgrestException &&
+      (const {'401', '403', '404', '42501', 'PGRST301'}.contains(error.code) ||
+          (error.code == 'P0001' &&
+              const {'not_authenticated', 'chat_not_found',
+                'academic_chat_expired', 'forbidden'}.contains(error.message)));
+
+  /// The exact row is looked up only to establish an upper history cursor.
+  /// The author's identity comes exclusively from the normal authorized page,
+  /// which enforces membership, personal clears and academic expiry.
+  static Future<Message?> loadForwardAuthorSource({
+    required String chatId,
+    required String messageId,
+    required String authorId,
+    required bool Function() isCurrent,
+  }) async {
+    if (!isCurrent()) return null;
+    try {
+      final source = await _sb
+          .from('messages')
+          .select('id,chat_id,author_id,created_at')
+          .eq('chat_id', chatId)
+          .eq('id', messageId)
+          .maybeSingle();
+      if (!isCurrent() || source == null) return null;
+      final at = DateTime.tryParse((source['created_at'] ?? '').toString());
+      if (at == null || source['chat_id'] != chatId ||
+          source['id'] != messageId || source['author_id'] != authorId) {
+        throw const FormatException('Invalid original message identity');
+      }
+      final response = await _sb.rpc('get_chat_messages_page', params: {
+        'p_chat_id': chatId,
+        'p_limit': 1,
+        'p_before_at': at.toUtc().add(const Duration(microseconds: 1))
+            .toIso8601String(),
+      });
+      if (!isCurrent()) return null;
+      if (response is! List || response.length > 1) {
+        throw const FormatException('Ambiguous original message page');
+      }
+      if (response.isEmpty) return null;
+      final value = response.single;
+      if (value is! Map<String, dynamic>) {
+        throw const FormatException('Invalid original message page');
+      }
+      validateConfirmedChatRow(value, chatId);
+      final visibleAt = DateTime.parse((value['at'] ?? value['created_at']).toString());
+      if (visibleAt.isBefore(at)) return null;
+      if (!visibleAt.isAtSameMomentAs(at) || value['id'] != messageId ||
+          value['author_id'] != authorId ||
+          ['author_name', 'author_login'].any(
+              (key) => value[key] != null && value[key] is! String)) {
+        // Multiple messages at the same timestamp cannot establish denial
+        // or a new positive identity from this bounded page.
+        throw const FormatException('Ambiguous original message identity');
+      }
+      return _messageFromRow(value, chatId: chatId);
+    } catch (error) {
+      if (_isForwardSourceDenial(error)) return null;
+      rethrow;
+    }
+  }
+
   static Future<Message?> loadMessageById({
     required String chatId,
     required String messageId,

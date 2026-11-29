@@ -45,6 +45,7 @@ class MessageBubble extends StatelessWidget {
   /// through online widgets. The caller supplies already-authorised files.
   final String? localOnlyUserId;
   final Widget Function(ChatFile file)? localOnlyAttachmentBuilder;
+  final Widget Function(TextStyle style)? localOnlyForwardContent;
 
   const MessageBubble({
     super.key,
@@ -67,6 +68,7 @@ class MessageBubble extends StatelessWidget {
     this.showTeamChatLinks = false,
     this.localOnlyUserId,
     this.localOnlyAttachmentBuilder,
+    this.localOnlyForwardContent,
   });
 
   Map<String, dynamic>? _parseForwardGroup(String text) {
@@ -316,7 +318,16 @@ class MessageBubble extends StatelessWidget {
 
                         // Текст/время выводим ТОЛЬКО когда это НЕ FG-сообщение.
                         if (fg == null) ...[
-                          if (message.text.isNotEmpty) ...[
+                          if (localOnly && localOnlyForwardContent != null) ...[
+                            localOnlyForwardContent!(TextStyle(
+                                color: textColor, fontSize: 14, height: 1.25)),
+                            Align(
+                              alignment: Alignment.bottomRight,
+                              child: Text(displayTime,
+                                  style: TextStyle(
+                                      color: textColor, fontSize: 11)),
+                            ),
+                          ] else if (message.text.isNotEmpty) ...[
                             _TextMessageContent(
                               text: message.text,
                               time: displayTime,

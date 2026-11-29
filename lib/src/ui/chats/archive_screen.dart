@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/ui/chats/data/chat_archive_api.dart';
 import 'package:student_platform/src/ui/chats/direct_chat_screen.dart';
 import 'package:student_platform/src/ui/learning/models/team.dart';
@@ -117,6 +118,9 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
   Future<void> _hidePersonal(_ArchivedChat c) async {
     final chatId = c.chatId;
     if (chatId == null || chatId.isEmpty) return;
+    final scope = AuthSessionScopeHost.maybeRead(context);
+    final owner = scope?.capture();
+    if (scope == null || owner == null) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -139,9 +143,11 @@ class _ArchiveScreenState extends State<ArchiveScreen> {
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (!mounted || confirmed != true || !scope.isCurrent(owner)) return;
     try {
-      await ChatArchiveApi.hidePersonalChatForMe(chatId: chatId);
+      await ChatArchiveApi.hidePersonalChatForMe(
+          chatId: chatId, scope: scope, owner: owner);
+      if (!mounted || !scope.isCurrent(owner)) return;
       await _load();
     } catch (e) {
       if (!mounted) return;

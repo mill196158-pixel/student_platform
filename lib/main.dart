@@ -81,6 +81,7 @@ import 'router_observer.dart';
 import 'src/ui/learning/state/team_cubit.dart';
 import 'src/ui/learning/models/team.dart';
 import 'src/ui/chats/core/chat_message_cache_store.dart';
+import 'src/ui/chats/core/forward_author_proof_cache.dart';
 import 'src/ui/chats/core/project_chat_server_cache.dart';
 import 'src/core/ordinary_history_maintenance_host.dart';
 import 'src/core/optional_image_cache_budget.dart';
@@ -821,6 +822,7 @@ Future<void> _initializeApp(
   await Future.wait([
     if (initializeTheme) themeService.initialize(),
     GlobalCache().initialize(),
+    ForwardAuthorProofCache.instance.initialize(),
     ChatMessageCacheStore.initializeCurrentUser(),
     ChatSummariesCache.initializeCurrentUser(),
     FriendsSnapshotCache.initializeCurrentUser(),
