@@ -29,6 +29,7 @@ import 'package:student_platform/src/ui/content/content_nav_executor.dart';
 import 'package:student_platform/src/ui/info/content_media_service.dart';
 import 'package:student_platform/src/ui/profile/profile_feed_service.dart';
 import 'package:student_platform/src/ui/profile/cache_diagnostics_screen.dart';
+import 'package:student_platform/src/ui/profile/edit_profile_screen.dart';
 import 'package:student_platform/src/ui/profile/profile_card_media_loader.dart';
 import 'package:student_platform/src/ui/profile/profile_avatar_image.dart';
 import 'package:student_platform/src/ui/profile/my_reviews_screen.dart';
@@ -391,7 +392,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   void _recordVisibleFeedImpression(ManagedProfileFeedCard card) {
     _visibleCarouselCardId = card.id;
     if (_cacheOnly || _boundaryInvalidated || !mounted ||
-        widget.onlineBarrier?.isOpen == false) return;
+        widget.onlineBarrier?.isOpen == false || _connection?.value == false) return;
     if (!(widget.activeListenable?.value ?? true) ||
         ModalRoute.of(context)?.isCurrent == false) return;
     if (_feed.isDemoFallback || _feed.hideFeed || _feed.showLoadError) return;
@@ -405,7 +406,11 @@ class _ProfileScreenState extends State<ProfileScreen>
     final owner = _onlineOwner;
     final generation = _onlineProfileGeneration;
     bool current() => owner != null && _isOnlineProfileCurrent(owner, generation) &&
-        widget.onlineBarrier?.isOpen != false;
+        widget.onlineBarrier?.isOpen != false && _connection?.value != false;
+    if (_connection?.value == false) {
+      _explainOfflineProfileAction();
+      return;
+    }
     if (!current() || !_isVisibleFeedCard(card)) return;
     if (!card.showDemoBadge && !card.id.startsWith('demo-')) {
       await _feedService.recordEvent(card.id, 'click');
@@ -762,11 +767,12 @@ class _ProfileScreenState extends State<ProfileScreen>
     return switch (connection.value) {
       true => 'Онлайн',
       false => 'Офлайн',
-      null => 'Проверка соединения…',
+      null => '',
     };
   }
 
   Future<void> _pollOnce() async {
+    if (_connection?.value == false) return;
     final id = _onlineOwner;
     final generation = _onlineProfileGeneration;
     if (id == null || !_isOnlineProfileCurrent(id, generation)) return;
@@ -897,7 +903,8 @@ class _ProfileScreenState extends State<ProfileScreen>
     final revision = ++_headerRevision;
     final scope = _profileScope;
     final owner = scope?.capture();
-    bool current() => _isOnlineProfileCurrent(id, generation) &&
+    bool current() => _connection?.value != false &&
+        _isOnlineProfileCurrent(id, generation) &&
         revision == _headerRevision &&
         (scope == null || (owner != null && scope.isCurrent(owner)));
     if (!current()) return;
@@ -969,8 +976,13 @@ class _ProfileScreenState extends State<ProfileScreen>
     }
   }
 
-  Future<void> _refreshProfileByRequest() =>
-      _refreshFromServer(refreshFeedNow: true);
+  Future<void> _refreshProfileByRequest() async {
+    if (_connection?.value == false || _cacheOnly) {
+      _explainOfflineProfileAction();
+      return;
+    }
+    await _refreshFromServer(refreshFeedNow: true);
+  }
 
   // ===== logout =====
   Future<void> _logout() async {
@@ -1196,15 +1208,8 @@ class _ProfileScreenState extends State<ProfileScreen>
         .where((s) => s.isNotEmpty)
         .join(' ');
     return Scaffold(
-        appBar: storage == null
-            ? null
-            : AppBar(
-                title: storage,
-                centerTitle: true,
-                toolbarHeight: MediaQuery.textScalerOf(context).scale(16) > 20
-                    ? 76
-                    : kToolbarHeight,
-              ),
+        extendBodyBehindAppBar: true,
+        appBar: _profileToolbar(offline: true, storage: storage),
         body: StudentProfileScreenPreview(
           displayName: name.isEmpty ? 'Студент' : name,
           groupLabel: (u['group_name'] ?? '').toString(),
@@ -1218,28 +1223,83 @@ class _ProfileScreenState extends State<ProfileScreen>
           onDiaryTap: _explainOfflineProfileAction,
           onMapTap: _explainOfflineProfileAction,
           onReviewsTap: _explainOfflineProfileAction,
-          padding: EdgeInsets.fromLTRB(
-              16,
-              storage == null ? MediaQuery.paddingOf(context).top + 16 : 16,
-              16,
-              24),
+          padding: EdgeInsets.fromLTRB(16, _headerTopPadding(context), 16, 24),
           onMessagesTap:
               widget.cachedChats == null || widget.cachedCapabilities == null
                   ? null
                   : _openCachedMessages,
-          footer: Column(children: [
-            Text(
-                'Доступны сохранённый профиль и загруженные чаты. Для остальных действий понадобится интернет.',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodySmall),
-            const SizedBox(height: 8),
-            TextButton.icon(
-              onPressed: _logout,
-              icon: const Icon(Icons.logout),
-              label: const Text('Выйти из аккаунта'),
-            ),
-          ]),
+
         ));
+  }
+
+  double _headerTopPadding(BuildContext context) =>
+      MediaQuery.paddingOf(context).top + kToolbarHeight - 16;
+
+  AppBar _profileToolbar({bool offline = false, Widget? storage}) => AppBar(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        systemOverlayStyle: Theme.of(context).appBarTheme.systemOverlayStyle,
+        title: storage,
+        centerTitle: true,
+        leading: IconButton(
+          tooltip: 'Редактировать',
+          icon: const Icon(Icons.tune),
+          onPressed: () => _openProfileSettings(offline: offline),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Обновить',
+            icon: const Icon(Icons.refresh),
+            onPressed: _refreshProfileByRequest,
+          ),
+          IconButton(
+            tooltip: 'Выйти',
+            icon: const Icon(Icons.logout),
+            onPressed: _logout,
+          ),
+        ],
+      );
+
+  Future<void> _openProfileSettings({required bool offline}) async {
+    if (offline) {
+      final reader = widget.cachedReader, caps = widget.cachedCapabilities;
+      final permit = caps?.capture(SessionCapability.cachedRead);
+      if (reader == null || caps == null || permit == null) return;
+      bool current() => mounted && !_cachedBoundaryEnd.isCompleted &&
+          identical(widget.cachedReader, reader) &&
+          identical(widget.cachedCapabilities, caps) &&
+          reader.permitsContent(caps, permit);
+      if (!current()) return;
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => FutureBuilder<void>(
+          future: _cachedBoundaryEnd.future,
+          builder: (_, __) => ListenableBuilder(
+            listenable: caps,
+            builder: (context, _) => current()
+                ? EditProfileScreen(
+                    readOnly: true,
+                    savedProfile: _user,
+                    savedAvatar: _cachedAvatar,
+                    canReadSaved: current,
+                  )
+                : Scaffold(
+                    appBar: AppBar(title: const Text('Настройки профиля')),
+                    body: const Center(child: Text('Данные недоступны.'))),
+          ),
+        ),
+      ));
+      return;
+    }
+    _editingProfile = true;
+    try {
+      await context.push('/edit-profile');
+      if (mounted) await _loadLocal();
+    } finally {
+      _editingProfile = false;
+      if (mounted) _onActiveChanged();
+    }
   }
 
   // ===== UI =====
@@ -1267,46 +1327,12 @@ class _ProfileScreenState extends State<ProfileScreen>
     final group = (u?['group_name'] ?? '') as String;
     final fullName = [first, last].where((s) => s.isNotEmpty).join(' ').trim();
 
-    // Поднять шапку профиля ~28px: аватар слегка заходит в центр AppBar.
-    final headerTopPad =
-        MediaQuery.paddingOf(context).top + kToolbarHeight - 16;
+    final headerTopPad = _headerTopPadding(context);
 
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       extendBodyBehindAppBar: true,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        scrolledUnderElevation: 0,
-        systemOverlayStyle: Theme.of(context).appBarTheme.systemOverlayStyle,
-        leading: IconButton(
-          tooltip: 'Редактировать',
-          icon: const Icon(Icons.tune),
-          onPressed: () async {
-            _editingProfile = true;
-            try {
-              await context.push('/edit-profile');
-              if (mounted) await _loadLocal();
-            } finally {
-              _editingProfile = false;
-              if (mounted) _onActiveChanged();
-            }
-          },
-        ),
-        actions: [
-          IconButton(
-            tooltip: 'Обновить',
-            icon: const Icon(Icons.refresh),
-            onPressed: _refreshProfileByRequest,
-          ),
-          IconButton(
-            tooltip: 'Выйти',
-            icon: const Icon(Icons.logout),
-            onPressed: _logout,
-          ),
-        ],
-      ),
+      appBar: _profileToolbar(),
       body: Theme(
         data: Theme.of(context).copyWith(
           textTheme: Theme.of(context).textTheme.apply(
@@ -1328,7 +1354,8 @@ class _ProfileScreenState extends State<ProfileScreen>
             feedCards: cards,
             onFeedTap: _onManagedFeedTap,
             onFeedVisible: _recordVisibleFeedImpression,
-            onDiaryTap: () => context.push('/my-diary'),
+            onDiaryTap: _connection?.value == false
+                ? _explainOfflineProfileAction : () => context.push('/my-diary'),
             onMapTap: () => Navigator.push(
               context,
               MaterialPageRoute(
@@ -1336,6 +1363,10 @@ class _ProfileScreenState extends State<ProfileScreen>
               ),
             ),
             onReviewsTap: () {
+              if (_connection?.value == false) {
+                _explainOfflineProfileAction();
+                return;
+              }
               Navigator.of(context).push(
                 MaterialPageRoute(builder: (_) => const MyReviewsScreen()),
               );
@@ -1349,6 +1380,10 @@ class _ProfileScreenState extends State<ProfileScreen>
               await _pollOnce();
             },
             onFriendsTap: () async {
+              if (_connection?.value == false) {
+                _explainOfflineProfileAction();
+                return;
+              }
               await Navigator.of(context).push(
                 MaterialPageRoute(builder: (_) => const MyFriendsScreen()),
               );

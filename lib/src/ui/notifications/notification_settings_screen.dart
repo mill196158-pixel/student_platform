@@ -2,6 +2,10 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:student_ui/student_ui.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
+import 'package:student_platform/src/core/auth_session_scope_host.dart';
+import 'package:student_platform/src/core/session_capabilities_host.dart';
+import 'package:student_platform/src/ui/profile/profile_write_access.dart';
 
 import 'package:student_platform/src/services/push/notification_preferences_api.dart';
 import 'package:student_platform/src/services/push/push_notification_service.dart';
@@ -65,13 +69,18 @@ class _NotificationSettingsScreenState
       _osStatus == AuthorizationStatus.provisional;
 
   Future<void> _patch(Map<String, dynamic> patch) async {
+    if (_saving || !hasProfileWriteAccess(context)) return;
+    final scope = AuthSessionScopeHost.maybeRead(context);
+    final owner = scope?.capture();
+    bool current() => mounted && hasProfileWriteAccess(context) &&
+        (scope == null || (owner != null && scope.isCurrent(owner)));
     setState(() => _saving = true);
     try {
       final next = await _api.updateMine(patch);
-      if (!mounted) return;
+      if (!current()) return;
       setState(() => _prefs = next);
     } catch (e) {
-      if (!mounted) return;
+      if (!current()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Не удалось сохранить настройки')),
       );
@@ -82,6 +91,17 @@ class _NotificationSettingsScreenState
 
   @override
   Widget build(BuildContext context) {
+    final connection = AppConnectionStatusHost.maybeOf(context);
+    SessionCapabilitiesHost.maybeOf(context);
+    AuthSessionScopeHost.maybeOf(context);
+    return connection == null ? _buildSettings(context) : ListenableBuilder(
+      listenable: connection,
+      builder: (context, _) => _buildSettings(context),
+    );
+  }
+
+  Widget _buildSettings(BuildContext context) {
+    final canWrite = hasProfileWriteAccess(context);
     final colors = Theme.of(context).colorScheme;
     final background = Theme.of(context).scaffoldBackgroundColor;
     return Scaffold(
@@ -136,7 +156,7 @@ class _NotificationSettingsScreenState
                       title: 'Личные сообщения',
                       subtitle: 'Новые диалоги и ответы',
                       value: _prefs.dmMessages,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({'dm_messages': v}),
                       showDivider: true,
                     ),
@@ -145,7 +165,7 @@ class _NotificationSettingsScreenState
                       title: 'Друзья',
                       subtitle: 'Заявки и принятие',
                       value: _prefs.friendRequests && _prefs.friendAccepts,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({
                         'friend_requests': v,
                         'friend_accepts': v,
@@ -162,7 +182,7 @@ class _NotificationSettingsScreenState
                       title: 'Задания и учёба',
                       subtitle: 'Новые работы и дедлайны',
                       value: _prefs.studyAssignments,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({'study_assignments': v}),
                       showDivider: true,
                     ),
@@ -171,7 +191,7 @@ class _NotificationSettingsScreenState
                       title: 'Изменения расписания',
                       subtitle: 'Переносы и отмены пар',
                       value: _prefs.scheduleChanges,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({'schedule_changes': v}),
                     ),
                   ],
@@ -185,7 +205,7 @@ class _NotificationSettingsScreenState
                       title: 'Ответы в группах',
                       subtitle: 'Когда отвечают вам',
                       value: _prefs.groupReplies,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({'group_replies': v}),
                       showDivider: true,
                     ),
@@ -194,7 +214,7 @@ class _NotificationSettingsScreenState
                       title: 'Все сообщения групп',
                       subtitle: 'Каждое сообщение команды',
                       value: _prefs.groupAllMessages,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({'group_all_messages': v}),
                       showDivider: true,
                     ),
@@ -203,7 +223,7 @@ class _NotificationSettingsScreenState
                       title: 'Темы и сборы',
                       subtitle: 'Выбор тем, дедлайны, подтверждения',
                       value: _prefs.groupActions,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({'group_actions': v}),
                     ),
                   ],
@@ -217,7 +237,7 @@ class _NotificationSettingsScreenState
                       title: 'Текст в уведомлении',
                       subtitle: 'Показывать превью сообщения',
                       value: _prefs.showMessagePreview,
-                      enabled: !_saving,
+                      enabled: !_saving && canWrite,
                       onChanged: (v) => _patch({'show_message_preview': v}),
                     ),
                   ],

@@ -20,6 +20,7 @@ import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
 import 'package:student_platform/src/ui/profile/profile_screen.dart';
 import 'package:student_platform/src/ui/profile/profile_avatar_image.dart';
 import 'package:student_platform/src/ui/profile/cache_diagnostics_screen.dart';
+import 'package:student_platform/src/ui/profile/edit_profile_screen.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'auth_session_scope_test.dart' show fakeSession;
 
@@ -160,6 +161,17 @@ void main() {
     await tester.pump();
     expect(find.text('Это действие доступно после подключения к интернету.'),
         findsOneWidget);
+
+    await tester.tap(find.byTooltip('Редактировать'));
+    await tester.pumpAndSettle();
+    expect(find.text('Настройки профиля'), findsOneWidget);
+    expect(find.descendant(of: find.byType(EditProfileScreen),
+        matching: find.text('Сохранённое имя')), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.edit));
+    await tester.pump();
+    expect(calls, 0);
+    await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('Данные приложения'));
     await tester.pumpAndSettle();

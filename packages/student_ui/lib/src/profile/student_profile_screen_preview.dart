@@ -362,9 +362,10 @@ class _SoftHeader extends StatelessWidget {
           Semantics(
             liveRegion: true,
             child: Text(
-              connectionLabel!,
+              connectionLabel!.isEmpty ? ' ' : connectionLabel!,
               style: text.bodyLarge,
               textAlign: TextAlign.center,
+              maxLines: 1,
             ),
           ),
         ],

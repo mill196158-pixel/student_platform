@@ -1,6 +1,7 @@
 import 'package:student_ui/student_ui.dart' show ProductLoadingIndicator;
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -8,15 +9,29 @@ import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
+import 'package:student_platform/src/core/session_capabilities_host.dart';
 import 'package:student_platform/src/core/legacy_user_cache.dart';
 import '../../themes/theme_service.dart';
 import 'theme_mode_picker.dart';
 import 'cache_diagnostics_screen.dart';
 import 'profile_avatar_image.dart';
+import 'profile_write_access.dart';
 
 class EditProfileScreen extends StatefulWidget {
-  const EditProfileScreen({super.key});
+  const EditProfileScreen({
+    super.key,
+    this.readOnly = false,
+    this.savedProfile,
+    this.savedAvatar,
+    this.canReadSaved,
+  });
+
+  final bool readOnly;
+  final Map<String, dynamic>? savedProfile;
+  final Uint8List? savedAvatar;
+  final bool Function()? canReadSaved;
 
   @override
   State<EditProfileScreen> createState() => _EditProfileScreenState();
@@ -51,6 +66,8 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
   final _sb = Supabase.instance.client;
 
+  bool get _mayWrite => !widget.readOnly && hasProfileWriteAccess(context);
+
   @override
   void initState() {
     super.initState();
@@ -58,6 +75,13 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   }
 
   Future<void> _bootstrap() async {
+    if (widget.readOnly) {
+      final saved = widget.savedProfile;
+      if (saved != null && widget.canReadSaved?.call() == true) {
+        _applySavedProfile(saved);
+      }
+      return;
+    }
     final initial = _sb.auth.currentSession;
     if (initial == null) return;
     final owner = (initial.user.id, initial.accessToken, initial.refreshToken);
@@ -66,17 +90,18 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     final current = _sb.auth.currentSession;
     if (current == null ||
         (current.user.id, current.accessToken, current.refreshToken) != owner) return;
-    if (user != null) {
-      _user = user;
-      _firstName.text = (_user?['name'] ?? '') as String;
-      _lastName.text = (_user?['surname'] ?? '') as String;
-      _university.text = _fixedUniversity;
-      _group.text = (_user?['group_name'] ?? '') as String;
-      final st = (_user?['status'] ?? '') as String;
-      if (st.isNotEmpty) _status = st;
-      _avatarUrl = (_user?['avatar_url'] as String?)?.trim();
-      setState(() {});
-    }
+    if (user != null) setState(() => _applySavedProfile(user));
+  }
+
+  void _applySavedProfile(Map<String, dynamic> user) {
+    _user = user;
+    _firstName.text = (user['name'] ?? '') as String;
+    _lastName.text = (user['surname'] ?? '') as String;
+    _university.text = _fixedUniversity;
+    _group.text = (user['group_name'] ?? '') as String;
+    final status = (user['status'] ?? '') as String;
+    if (status.isNotEmpty) _status = status;
+    _avatarUrl = (user['avatar_url'] as String?)?.trim();
   }
 
   @override
@@ -91,12 +116,17 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   /// Загрузка в `<uid>/<fileName>.jpg`. Это критично для RLS.
   Future<void> _pickAvatar() async {
     final session = _sb.auth.currentSession;
-    if (_saving || session == null || _user?['id'] != session.user.id) return;
+    if (_saving ||
+        !_mayWrite ||
+        session == null ||
+        _user?['id'] != session.user.id) return;
     final scope = AuthSessionScopeHost.maybeRead(context);
     final operation = scope?.capture();
     if (scope != null && operation == null) return;
     final id = session.user.id;
-    bool current() => mounted && _sb.auth.currentUser?.id == id &&
+    bool current() => mounted &&
+        _mayWrite &&
+        _sb.auth.currentUser?.id == id &&
         (operation != null
             ? scope!.isCurrent(operation)
             : _sb.auth.currentSession?.accessToken == session.accessToken);
@@ -161,18 +191,22 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
   Future<void> _save() async {
     if (!mounted) return;
-    context.pop();
+    await Navigator.of(context).maybePop();
   }
 
   Future<void> _setStatus(String newStatus) async {
     final session = _sb.auth.currentSession;
-    if (_savingStatus || session == null || _user?['id'] != session.user.id) {
+    if (_savingStatus ||
+        !_mayWrite ||
+        session == null ||
+        _user?['id'] != session.user.id) {
       return;
     }
     final scope = AuthSessionScopeHost.maybeRead(context);
     if (scope != null && scope.capture() == null) return;
     final generation = scope?.generation;
     bool sameOwner() {
+      if (!mounted || !_mayWrite) return false;
       final current = _sb.auth.currentSession;
       if (current == null || current.user.id != session.user.id) return false;
       if (scope == null) return current.accessToken == session.accessToken;
@@ -223,6 +257,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   }
 
   Future<void> _openStatusPicker() async {
+    if (!_mayWrite) return;
     final picked = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Colors.transparent,
@@ -236,13 +271,23 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   }
 
   Future<void> _openChangePassword() async {
+    if (!_mayWrite) return;
+    final initial = _sb.auth.currentSession;
+    if (initial == null) return;
+    final scope = AuthSessionScopeHost.maybeRead(context);
+    final owner = scope?.capture();
+    bool canSubmit() => mounted &&
+        _mayWrite &&
+        (scope == null
+            ? _sb.auth.currentSession?.accessToken == initial.accessToken
+            : owner != null && scope.isCurrent(owner));
     final ok = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => const _ChangePasswordSheet(),
+      builder: (ctx) => _ChangePasswordSheet(canSubmit: canSubmit),
     );
-    if (ok == true && mounted) {
+    if (ok == true && canSubmit()) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Пароль изменён')),
       );
@@ -251,11 +296,25 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final connection = AppConnectionStatusHost.maybeOf(context);
+    SessionCapabilitiesHost.maybeOf(context);
+    AuthSessionScopeHost.maybeOf(context);
+    return connection == null
+        ? _buildSettings(context)
+        : ListenableBuilder(
+            listenable: connection, builder: (context, _) => _buildSettings(context));
+  }
+
+  Widget _buildSettings(BuildContext context) {
+    final canWrite = _mayWrite;
     final colors = Theme.of(context).colorScheme;
     ImageProvider? avatarProvider;
     if (_avatarPath != null) {
       avatarProvider = FileImage(File(_avatarPath!));
-    } else if (_avatarUrl != null && _avatarUrl!.isNotEmpty) {
+    } else if (widget.readOnly && widget.canReadSaved?.call() == true &&
+        widget.savedAvatar != null) {
+      avatarProvider = MemoryImage(widget.savedAvatar!);
+    } else if (!widget.readOnly && _avatarUrl != null && _avatarUrl!.isNotEmpty) {
       avatarProvider = CachedNetworkImageProvider(_avatarUrl!);
     }
 
@@ -268,7 +327,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         scrolledUnderElevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
-          onPressed: () => context.pop(),
+          onPressed: () => Navigator.of(context).maybePop(),
         ),
         title: Text(
           'Настройки профиля',
@@ -333,7 +392,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                     right: 0,
                     bottom: 0,
                     child: GestureDetector(
-                      onTap: _pickAvatar,
+                      onTap: canWrite ? _pickAvatar : null,
                       child: Container(
                         width: 32,
                         height: 32,
@@ -401,7 +460,8 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                       ),
                       title: _status,
                       subtitle: 'Нажмите, чтобы изменить',
-                      onTap: _savingStatus || _user == null ? null : _openStatusPicker,
+                      onTap: !canWrite || _savingStatus || _user == null
+                          ? null : _openStatusPicker,
                     );
                   },
                 ),
@@ -409,7 +469,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
             ),
             const SizedBox(height: 14),
             const _SettingsSectionLabel('Оформление'),
-            const _ProfileFieldsCard(children: [_ThemePreference()]),
+            _ProfileFieldsCard(children: [_ThemePreference(canWrite: canWrite)]),
             const SizedBox(height: 14),
             const _SettingsSectionLabel('Данные'),
             _ProfileFieldsCard(children: [
@@ -430,14 +490,14 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                   icon: Icons.notifications_none_rounded,
                   title: 'Уведомления',
                   subtitle: 'Пуши, сообщения, учёба',
-                  onTap: () => context.push('/notification-settings'),
+                  onTap: canWrite ? () => context.push('/notification-settings') : null,
                   showDivider: true,
                 ),
                 _SettingsNavRow(
                   icon: Icons.lock_outline_rounded,
                   title: 'Сменить пароль',
                   subtitle: 'Новый пароль для входа',
-                  onTap: _openChangePassword,
+                  onTap: canWrite ? _openChangePassword : null,
                 ),
               ],
             ),
@@ -449,7 +509,9 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 }
 
 class _ThemePreference extends StatefulWidget {
-  const _ThemePreference();
+  const _ThemePreference({required this.canWrite});
+
+  final bool canWrite;
 
   @override
   State<_ThemePreference> createState() => _ThemePreferenceState();
@@ -459,8 +521,10 @@ class _ThemePreferenceState extends State<_ThemePreference> {
   bool _saving = false;
 
   Future<void> _openPicker(ThemeMode current) async {
+    if (!widget.canWrite) return;
     final mode = await showThemeModePicker(context, current);
-    if (!mounted || mode == null || mode == current) return;
+    if (!mounted || !widget.canWrite || !hasProfileWriteAccess(context) ||
+        mode == null || mode == current) return;
     setState(() => _saving = true);
     try {
       await themeService.select(mode);
@@ -482,7 +546,7 @@ class _ThemePreferenceState extends State<_ThemePreference> {
         icon: Icons.brightness_6_outlined,
         title: 'Тема',
         subtitle: themeModeLabel(mode),
-        onTap: _saving ? null : () => _openPicker(mode),
+        onTap: _saving || !widget.canWrite ? null : () => _openPicker(mode),
       ),
     );
   }
@@ -817,7 +881,9 @@ class _CompactField extends StatelessWidget {
 }
 
 class _ChangePasswordSheet extends StatefulWidget {
-  const _ChangePasswordSheet();
+  const _ChangePasswordSheet({required this.canSubmit});
+
+  final bool Function() canSubmit;
 
   @override
   State<_ChangePasswordSheet> createState() => _ChangePasswordSheetState();
@@ -840,7 +906,7 @@ class _ChangePasswordSheetState extends State<_ChangePasswordSheet> {
   }
 
   Future<void> _submit() async {
-    if (_busy) return;
+    if (_busy || !widget.canSubmit()) return;
     setState(() => _error = null);
     if (!(_formKey.currentState?.validate() ?? false)) return;
 
@@ -849,7 +915,7 @@ class _ChangePasswordSheetState extends State<_ChangePasswordSheet> {
     try {
       await Supabase.instance.client.auth
           .updateUser(UserAttributes(password: password));
-      if (!mounted) return;
+      if (!mounted || !widget.canSubmit()) return;
       Navigator.of(context).pop(true);
     } on AuthException catch (e) {
       if (!mounted) return;
@@ -864,7 +930,18 @@ class _ChangePasswordSheetState extends State<_ChangePasswordSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final connection = AppConnectionStatusHost.maybeOf(context);
+    SessionCapabilitiesHost.maybeOf(context);
+    AuthSessionScopeHost.maybeOf(context);
+    return connection == null ? _buildSheet(context) : ListenableBuilder(
+      listenable: connection,
+      builder: (context, _) => _buildSheet(context),
+    );
+  }
+
+  Widget _buildSheet(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final canSubmit = widget.canSubmit();
     final bottom = MediaQuery.viewInsetsOf(context).bottom;
     return Padding(
       padding: EdgeInsets.only(bottom: bottom),
@@ -935,6 +1012,7 @@ class _ChangePasswordSheetState extends State<_ChangePasswordSheet> {
                     controller: _newCtrl,
                     label: 'Новый пароль',
                     obscure: _obscureNew,
+                    enabled: canSubmit,
                     onToggle: () => setState(() => _obscureNew = !_obscureNew),
                     validator: (v) {
                       final t = (v ?? '').trim();
@@ -947,6 +1025,7 @@ class _ChangePasswordSheetState extends State<_ChangePasswordSheet> {
                     controller: _confirmCtrl,
                     label: 'Повторите пароль',
                     obscure: _obscureConfirm,
+                    enabled: canSubmit,
                     onToggle: () =>
                         setState(() => _obscureConfirm = !_obscureConfirm),
                     validator: (v) {
@@ -968,7 +1047,7 @@ class _ChangePasswordSheetState extends State<_ChangePasswordSheet> {
                   ],
                   const SizedBox(height: 22),
                   FilledButton(
-                    onPressed: _busy ? null : _submit,
+                    onPressed: _busy || !canSubmit ? null : _submit,
                     style: FilledButton.styleFrom(
                       backgroundColor: colors.primary,
                       foregroundColor: colors.onPrimary,
@@ -1019,6 +1098,7 @@ class _PasswordField extends StatelessWidget {
     required this.controller,
     required this.label,
     required this.obscure,
+    required this.enabled,
     required this.onToggle,
     required this.validator,
   });
@@ -1026,6 +1106,7 @@ class _PasswordField extends StatelessWidget {
   final TextEditingController controller;
   final String label;
   final bool obscure;
+  final bool enabled;
   final VoidCallback onToggle;
   final String? Function(String?) validator;
 
@@ -1034,6 +1115,7 @@ class _PasswordField extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     return TextFormField(
       controller: controller,
+      enabled: enabled,
       obscureText: obscure,
       validator: validator,
       style: TextStyle(
