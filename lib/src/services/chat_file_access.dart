@@ -561,7 +561,8 @@ class ChatFileAccess {
     }
   }
 
-  static Future<bool> _hasReceipt(File file, String sid) async {
+  static Future<bool> _hasReceipt(File file, String sid,
+      {void Function()? onPendingRevalidation}) async {
     try {
       if (kDebugMode && !kIsWeb && const bool.fromEnvironment('QA_RECEIPT_ISOLATE')) {
         final path = file.path;
@@ -580,7 +581,17 @@ class ChatFileAccess {
       final proof = hasPending
           ? (_pendingTickets[pending.path] == sid ? pending : null)
           : receipt;
-      final allowed = !await _hasDenyMarker(file) &&
+      final denied = await _hasDenyMarker(file);
+      if (onPendingRevalidation != null && !denied && hasPending && proof == null &&
+          await FileSystemEntity.type(pending.path, followLinks: false) == FileSystemEntityType.file &&
+          await FileSystemEntity.type(file.path, followLinks: false) == FileSystemEntityType.file &&
+          await file.length() > 0 &&
+          await pending.readAsString() == 'chat-file-grant-v2:$sid') {
+        // A crashed revalidation and an unpersisted denial can look identical.
+        // This marker can explain the missing preview but never grant access.
+        onPendingRevalidation();
+      }
+      final allowed = !denied &&
           proof != null &&
           await proof.readAsString() == 'chat-file-grant-v2:$sid' &&
           await file.length() > 0;
@@ -839,7 +850,8 @@ class ChatFileAccess {
   /// [permit] must remain true for the entire read; callers must also hide
   /// decoded content when that permit or the attachment access is revoked.
   static Future<Uint8List?> readCachedOnly(String url,
-      {required bool Function() permit, int? maxBytes}) async {
+      {required bool Function() permit, int? maxBytes,
+      void Function()? onPendingRevalidation}) async {
     final uid = userId;
     final sid = currentSessionBinding;
     final epoch = generation;
@@ -854,9 +866,12 @@ class ChatFileAccess {
       try {
         if (!current()) return null;
         final file = await _cachedFile(url, uid);
-        if (file == null || !current() || !await _hasReceipt(file, sid) || !current()) {
-          return null;
-        }
+        if (file == null || !current()) return null;
+        final granted = await _hasReceipt(file, sid,
+            onPendingRevalidation: onPendingRevalidation == null ? null : () {
+              if (current()) onPendingRevalidation();
+            });
+        if (!granted || !current()) return null;
         return await _withMediaRead<Uint8List?>(uid, keyFor(url)!, current, () async {
           Uint8List bytes;
           if (maxBytes == null) {

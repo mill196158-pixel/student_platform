@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:student_ui/student_ui.dart' show ProductLoadingIndicator;
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -6,6 +8,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/navigation/root_nav.dart';
 import 'package:student_platform/src/services/push/app_notifications_api.dart';
+import 'package:student_platform/src/services/push/in_app_notification_bus.dart';
 import 'package:student_platform/src/services/push/push_navigation.dart';
 import 'package:student_platform/src/services/push/push_payload.dart';
 import 'package:student_platform/src/ui/chats/dm_title.dart';
@@ -119,6 +122,7 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
   bool _canMarkAll = false;
   bool _markingAll = false;
   bool _opening = false;
+  bool _hiding = false;
   int _loadNumber = 0;
   String? _actionError;
   bool get _current =>
@@ -128,11 +132,49 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
   final Set<_NotifGroup> _expandedGroups = {};
   final Set<String> _expandedThreads = {};
   final Map<String, String> _peerNames = {};
+  late final AppLifecycleListener _lifecycle;
+  late final StreamSubscription<InAppNotificationEvent> _events;
+  Timer? _refreshTimer;
 
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(onResume: _refreshVisible);
+    _events = InAppNotificationBus.instance.stream.listen((event) {
+      // A single read can update many rows. Never apply a bus payload to the
+      // list directly: reload only this session's own authorized server rows.
+      if (event.type == '_badge_refresh' || PushPayload.knownTypes.contains(event.type)) {
+        _refreshTimer ??= Timer(const Duration(milliseconds: 100), _refreshVisible);
+      }
+    });
     _load();
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    _events.cancel();
+    _refreshTimer?.cancel();
+    super.dispose();
+  }
+
+  void _refreshVisible() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    if (!_current || _opening || ModalRoute.of(context)?.isCurrent != true ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+    unawaited(_load());
+  }
+
+  // The write emits its badge signal on an asynchronous broadcast stream.
+  // Start the authoritative fetch on the next event-loop turn, after that
+  // signal is queued. Only signals predating this fetch are covered by it.
+  Future<void> _refreshAfterWrite() async {
+    await Future<void>.delayed(Duration.zero);
+    if (!_current) return;
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    await _load();
   }
 
   Future<void> _load() async {
@@ -209,8 +251,11 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
       _actionError = null;
     });
     try {
-      await _api.markAllRead();
-      if (_current) await _load();
+      await _api.markAllRead(visibleUnreadIds: {
+        for (final item in _items)
+          if (item.isUnread) item.id,
+      });
+      await _refreshAfterWrite();
     } catch (_) {
       if (_current)
         setState(() =>
@@ -220,8 +265,22 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
     }
   }
 
+  Future<void> _hideItem(String id) async {
+    if (!_current || _opening || _hiding) return;
+    _hiding = true;
+    if (_actionError != null) setState(() => _actionError = null);
+    try {
+      await _api.hide(id);
+      await _refreshAfterWrite();
+    } catch (_) {
+      if (_current) setState(() => _actionError = 'Не удалось скрыть уведомление');
+    } finally {
+      _hiding = false;
+    }
+  }
+
   Future<void> _openItem(AppNotificationItem item) async {
-    if (!_current || _opening) return;
+    if (!_current || _opening || _hiding) return;
     final route = ModalRoute.of(context);
     if (route?.isCurrent != true) return;
     _opening = true;
@@ -441,11 +500,7 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
           expanded: open,
           onOpenLatest: () => _openItem(thread.latest),
           onOpenItem: _openItem,
-          onHideLatest: () async {
-            if (!_current || _opening) return;
-            await _api.hide(thread.latest.id);
-            if (mounted) await _load();
-          },
+          onHideLatest: () => _hideItem(thread.latest.id),
           onToggle: () => setState(() {
             if (open) {
               _expandedThreads.remove(thread.key);

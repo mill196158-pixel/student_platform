@@ -121,9 +121,11 @@ class MessageBubble extends StatelessWidget {
             ? constraints.maxWidth
             : MediaQuery.sizeOf(context).width;
         final avatarSlots = !isMe && reserveAvatarSpace ? 40.0 : 0.0;
-        final available = math.max(120.0, rowWidth - avatarSlots - 8);
+        // Context-menu previews can be narrower than a normal history row.
+        // Their preferred minimum must never exceed the actual parent.
+        final available = math.max(0.0, rowWidth - avatarSlots);
         final bubbleMaxWidth = math.min(
-          rowWidth >= 700 ? 380.0 : available * 0.9,
+          rowWidth >= 700 ? 380.0 : math.max(120.0, available - 8) * 0.9,
           available,
         );
 

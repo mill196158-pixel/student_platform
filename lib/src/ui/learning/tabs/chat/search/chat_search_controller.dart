@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../../models/message.dart';
+import '../message_receipt.dart';
 
 class ChatSearchController extends ChangeNotifier {
   final TextEditingController field = TextEditingController();
@@ -10,6 +11,9 @@ class ChatSearchController extends ChangeNotifier {
   List<String> matches = [];
   String _lastQuery = '';
   bool _isActive = false;
+
+  static bool matchesTime(Message message, String query) =>
+      query.isNotEmpty && localMessageTime(message.at).contains(query);
 
   bool get isActive => _isActive;
   bool get isSearching => _isActive && field.text.trim().isNotEmpty;

@@ -7,11 +7,13 @@ import android.content.pm.ApplicationInfo
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
+import android.util.AtomicFile
 import android.util.Log
 import com.google.firebase.messaging.RemoteMessage
 import io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingReceiver
 import io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingService
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 
 /** Handles FCM in the same private service as normal FlutterFire delivery. */
@@ -26,8 +28,8 @@ class StudentFirebaseMessagingService : FlutterFirebaseMessagingService() {
         // Keep Firebase's own acknowledgement, deduplication and tap behavior.
         super.handleIntent(intent)
         if (displayTag != null && revision != StudentReadNotificationSync.revision.get() &&
-            StudentReadNotificationSync.wasRead(this, displayTag)) {
-            // A foreground read may have completed while Firebase built the alert.
+            StudentReadNotificationSync.shouldSuppress(this, displayTag)) {
+            // Reading or switching accounts can race Firebase building the alert.
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(displayTag, 0)
         }
     }
@@ -50,6 +52,65 @@ object StudentReadNotificationSync {
     internal val revision = AtomicLong()
     private val unsaved = mutableMapOf<String, Long>()
     private var helper: ReadStore? = null
+
+    // Missing on upgrade until Flutter binds the first authenticated session.
+    // A persisted empty owner means explicit logout, even after process death.
+    private const val SIGNED_OUT = "-"
+    private val userId = Regex(UUID)
+    private var liveOwner: String? = null
+    private fun ownerFile(context: Context) =
+        AtomicFile(File(context.noBackupFilesDir, "student_alert_owner_v1"))
+
+    @Synchronized private fun owner(context: Context): String? {
+        liveOwner?.let { return it }
+        val file = ownerFile(context)
+        if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return null
+        val stored = try {
+            String(file.readFully(), Charsets.UTF_8).takeIf { userId.matches(it) }
+        } catch (_: IOException) {
+            null
+        }
+        return (stored ?: SIGNED_OUT).also { liveOwner = it }
+    }
+
+    @Synchronized fun bindOwner(context: Context, uid: String?) {
+        require(uid == null || userId.matches(uid))
+        val next = uid ?: SIGNED_OUT
+        val previous = owner(context)
+        liveOwner = next
+        if (previous != next) revision.incrementAndGet()
+        val file = ownerFile(context)
+        try {
+            val stream = file.startWrite()
+            try {
+                stream.write(next.toByteArray(Charsets.UTF_8))
+                file.finishWrite(stream)
+            } catch (e: IOException) {
+                file.failWrite(stream)
+                throw e
+            }
+        } catch (_: IOException) {
+            // Retain this process's guard and retry persistence on the next binding.
+            debug(context, "owner_not_persisted")
+        }
+        if (previous != next && android.os.Build.VERSION.SDK_INT >= 23) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            for (alert in manager.activeNotifications) {
+                val tag = alert.tag ?: continue
+                if (address.matches(tag) && !tag.startsWith("student:$next:")) {
+                    manager.cancel(tag, alert.id)
+                }
+            }
+        }
+    }
+
+    private fun wrongOwner(context: Context, tag: String): Boolean {
+        val current = owner(context) ?: return false
+        return !tag.startsWith("student:$current:")
+    }
+
+    internal fun shouldSuppress(context: Context, tag: String) =
+        wrongOwner(context, tag) || wasRead(context, tag)
 
     private class ReadStore(context: Context) : SQLiteOpenHelper(context,
         File(context.noBackupFilesDir, "student_read_notifications_v1.db").absolutePath, null, 1) {
@@ -92,7 +153,11 @@ object StudentReadNotificationSync {
             debug(context, "display_without_matching_address")
             return null
         }
-        if (wasRead(context, tag)) {
+        if (wrongOwner(context, tag)) {
+            // Do not mark it read. It still belongs to the other student's inbox.
+            intent.putExtra("gcm.n.noui", "1")
+            debug(context, "suppressed_other_owner")
+        } else if (wasRead(context, tag)) {
             intent.putExtra("gcm.n.noui", "1")
             debug(context, "suppressed_read_display")
         } else {

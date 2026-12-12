@@ -80,8 +80,10 @@ class _StudentBottomNavState extends State<StudentBottomNav> {
     final selectedIndex = _previewIndex ?? widget.currentIndex;
     final mediaQuery = MediaQuery.of(context);
     final safeBottom = mediaQuery.padding.bottom;
+    // The 64px bar already leaves 8px below its labels. Retain smaller
+    // system insets as-is and never invert the bounds of clamp.
     final reducedBottom =
-        safeBottom > 0 ? (safeBottom - 12).clamp(18.0, safeBottom) : 0.0;
+        safeBottom <= 18 ? safeBottom : (safeBottom - 8).clamp(18.0, safeBottom);
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -133,6 +135,7 @@ class _StudentBottomNavState extends State<StudentBottomNav> {
                     return TextStyle(
                       color: selected ? active : inactive,
                       fontSize: 12,
+                      letterSpacing: 0,
                       fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                       height: 1,
                     );

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../../models/assignment.dart';
 import '../../../state/team_cubit.dart';
 import '../models/chat_card_envelope.dart';
+import '../message_receipt.dart';
 import '../pinned_strip.dart';
 
 class PinController extends ChangeNotifier {
@@ -97,7 +98,8 @@ class PinController extends ChangeNotifier {
 
   List<PinEntry> get pins => List.from(_pins);
 
-  String _time(DateTime dt) {
-    return '${dt.day.toString().padLeft(2, '0')}.${dt.month.toString().padLeft(2, '0')} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+  String _time(DateTime timestamp) {
+    final local = timestamp.toLocal();
+    return '${local.day.toString().padLeft(2, '0')}.${local.month.toString().padLeft(2, '0')} ${localMessageTime(local)}';
   }
 }

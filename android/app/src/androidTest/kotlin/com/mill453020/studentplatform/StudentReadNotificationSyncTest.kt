@@ -49,6 +49,7 @@ class StudentReadNotificationSyncTest {
         }
         manager.createNotificationChannel(NotificationChannel(channel, "Read test", NotificationManager.IMPORTANCE_LOW))
         try {
+            StudentReadNotificationSync.bindOwner(context, uid)
             val card = Notification.Builder(context, channel)
                 .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Fixture").build()
             for (t in ownTags) manager.notify(t, 0, card)
@@ -71,15 +72,34 @@ class StudentReadNotificationSyncTest {
             }
             StudentReadNotificationSync.prepare(context, oldSdkKeys)
             assertEquals("1", oldSdkKeys.getStringExtra("gcm.n.noui"))
-            for ((user, id) in listOf(uid to second, otherUser to first)) {
-                val unaffected = display(user, id)
-                StudentReadNotificationSync.prepare(context, unaffected)
-                assertFalse(unaffected.hasExtra("gcm.n.noui"))
-            }
+            val own = display(uid, second)
+            StudentReadNotificationSync.prepare(context, own)
+            assertFalse(own.hasExtra("gcm.n.noui"))
+            val delayed = display(otherUser, first)
+            StudentReadNotificationSync.prepare(context, delayed)
+            assertEquals("1", delayed.getStringExtra("gcm.n.noui"))
+            assertFalse(StudentReadNotificationSync.wasRead(context, tag(otherUser, first)))
+
+            // Switching while Firebase builds a card must drop only the old
+            // owner's alerts. It is not a read receipt for either student.
+            StudentReadNotificationSync.bindOwner(context, otherUser)
+            waitForTags(setOf(tag(otherUser, first)))
+            assertTrue(StudentReadNotificationSync.shouldSuppress(context, tag(uid, second)))
+            val nowCurrent = display(otherUser, first)
+            StudentReadNotificationSync.prepare(context, nowCurrent)
+            assertFalse(nowCurrent.hasExtra("gcm.n.noui"))
+            StudentReadNotificationSync.bindOwner(context, null)
+            waitForTags(emptySet())
+            val afterLogout = display(otherUser, first)
+            StudentReadNotificationSync.prepare(context, afterLogout)
+            assertEquals("1", afterLogout.getStringExtra("gcm.n.noui"))
+            StudentReadNotificationSync.bindOwner(context, uid)
+            assertFalse(StudentReadNotificationSync.shouldSuppress(context, tag(uid, second)))
             val legacy = display(uid, first).apply { removeExtra("gcm.n.tag") }
             StudentReadNotificationSync.prepare(context, legacy)
             assertFalse(legacy.hasExtra("gcm.n.noui"))
         } finally {
+            StudentReadNotificationSync.bindOwner(context, null)
             for (t in ownTags) manager.cancel(t, 0)
             manager.deleteNotificationChannel(channel)
         }

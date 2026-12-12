@@ -3360,9 +3360,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       final ext = f.fileName.split('.').last.toLowerCase();
       if (ext.contains(q)) return true;
     }
-    final ts =
-        '${m.at.hour.toString().padLeft(2, '0')}:${m.at.minute.toString().padLeft(2, '0')}';
-    if (ts.contains(q)) return true;
+    if (ChatSearchController.matchesTime(m, q)) return true;
     final words = q.split(' ');
     if (words.length > 1) {
       final textLower = m.text.toLowerCase();

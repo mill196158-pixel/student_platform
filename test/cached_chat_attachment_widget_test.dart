@@ -164,6 +164,79 @@ void main() {
     expect(find.text('Локальная копия недоступна.'), findsOneWidget);
     ScaffoldMessenger.of(tester.element(find.byType(AppFileCard))).clearSnackBars();
     await tester.pumpAndSettle();
+    // An interrupted access check is not a grant, even if the file is intact.
+    const pendingHint = 'Для проверки доступа подключитесь к сети и снова откройте чат.';
+    final pendingDoc = makeFile('pending.pdf', 'application/pdf');
+    final pendingImage = makeFile('pending.png', 'image/png');
+    final pendingPaths = <String>[];
+    await tester.runAsync(() async {
+      for (final item in [pendingDoc, pendingImage]) {
+        await save(item, png);
+        final key = ChatFileAccess.keyFor(item.fileUrl)!;
+        final path = '${dir.path}/authorized_chat_files/$uid/${sha256.convert(utf8.encode('$uid:$key'))}';
+        await File('$path.grant').rename('$path.pending');
+        pendingPaths.add(path);
+      }
+    });
+    await tester.runAsync(() async {
+      var hinted = false;
+      expect(await ChatFileAccess.readCachedOnly(pendingDoc.fileUrl,
+          permit: () => true, onPendingRevalidation: () => hinted = true), isNull);
+      expect(hinted, isTrue);
+    });
+    var openedPending = false;
+    await mount(pendingDoc, actualRead: true, open: (_) async {
+      openedPending = true;
+      return true;
+    });
+    Future<void> waitForLocalRead() async {
+      for (var i = 0; i < 100; i++) {
+        final future = tester.widget<FutureBuilder<Uint8List?>>(
+            find.byType(FutureBuilder<Uint8List?>)).future!;
+        var resolved = false;
+        unawaited(future.then((_) { resolved = true; }));
+        await tester.pump();
+        if (resolved) {
+          await tester.pump();
+          return;
+        }
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      }
+      fail('Cached attachment did not resolve');
+    }
+    await waitForLocalRead();
+    tester.widget<AppFileCard>(find.byType(AppFileCard)).onTap!();
+    await tester.pump();
+    expect(find.text(pendingHint), findsOneWidget,
+        reason: tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(' | '));
+    expect(openedPending, isFalse);
+    ScaffoldMessenger.of(tester.element(find.byType(AppFileCard))).clearSnackBars();
+    await tester.pumpAndSettle();
+    await mount(pendingImage, actualRead: true);
+    await waitForLocalRead();
+    expect(find.textContaining(pendingHint), findsOneWidget);
+    expect(thumbnail, findsNothing);
+    await tester.runAsync(() async {
+      final base = pendingPaths.first;
+      final marker = File('$base.pending');
+      final denial = File('$base.denied');
+      for (final state in ['different-session', 'first-download', 'denied', 'stale']) {
+        if (state == 'denied') await denial.writeAsString('denied');
+        await marker.writeAsString(switch (state) {
+          'different-session' => 'chat-file-grant-v2:another-session',
+          'first-download' => 'chat-file-pending-v1',
+          _ => 'chat-file-grant-v2:$sid',
+        });
+        var hinted = false;
+        final bytes = await ChatFileAccess.readCachedOnly(pendingDoc.fileUrl,
+            permit: () => state != 'stale',
+            onPendingRevalidation: () => hinted = true);
+        expect(bytes, isNull, reason: state);
+        expect(hinted, isFalse, reason: state);
+        if (state == 'denied') await denial.delete();
+      }
+    });
+    expect(requests, 0);
     final openedBytes = Completer<List<int>>();
     final actualDocumentRead = Completer<void>();
     await mount(document, read: (item) async {

@@ -53,6 +53,13 @@ class PushPayload {
 
   bool get isKnownType => knownTypes.contains(type);
 
+  /// Older deliveries did not carry a recipient. They still use the existing
+  /// server-side ownership checks. A named recipient must match at tap time.
+  bool isForUser(String? userId) =>
+      userId != null &&
+      userId.isNotEmpty &&
+      (!raw.containsKey('recipient_id') || raw['recipient_id'] == userId);
+
   static PushPayload? tryParse(Map<String, dynamic>? data) {
     if (data == null || data.isEmpty) return null;
 
@@ -108,16 +115,22 @@ class PushPayload {
       if (collectionId != null) 'collection_id': collectionId!,
       if (cardMessageId != null) 'card_message_id': cardMessageId!,
       if (messageId != null) 'message_id': messageId!,
+      if (raw['recipient_id'] != null) 'recipient_id': raw['recipient_id']!,
       if (raw['title'] != null) 'title': raw['title']!,
       if (raw['body'] != null) 'body': raw['body']!,
     };
-    final encoded = map.entries
+    String encode() => map.entries
         .map((e) =>
             '${Uri.encodeComponent(e.key)}=${Uri.encodeComponent(e.value)}')
         .join('&');
-    return encoded.length > 3500
-        ? 'type=${Uri.encodeComponent(type)}&chat_id=${Uri.encodeComponent(chatId ?? '')}'
-        : encoded;
+    final encoded = encode();
+    if (encoded.length <= 3500) return encoded;
+    // Drop presentation only. An oversized preview must never turn a guarded
+    // tap into an unaddressed one or lose its notification and message IDs.
+    map.remove('title');
+    map.remove('body');
+    final route = encode();
+    return route.length <= 3500 ? route : '';
   }
 
   static PushPayload? tryParseLocalPayload(String? raw) {
@@ -128,9 +141,16 @@ class PushPayload {
     for (final part in trimmed.split('&')) {
       final idx = part.indexOf('=');
       if (idx <= 0) continue;
-      final k = Uri.decodeComponent(part.substring(0, idx));
-      final v = Uri.decodeComponent(part.substring(idx + 1));
-      if (k.isNotEmpty) map[k] = v;
+      try {
+        final k = Uri.decodeComponent(part.substring(0, idx));
+        final v = Uri.decodeComponent(part.substring(idx + 1));
+        if (k == 'recipient_id' && map.containsKey(k)) return null;
+        if (k.isNotEmpty) map[k] = v;
+      } on ArgumentError {
+        return null;
+      } on FormatException {
+        return null;
+      }
     }
     return tryParse(map);
   }

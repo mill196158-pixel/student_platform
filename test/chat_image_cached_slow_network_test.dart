@@ -152,7 +152,6 @@ void main() {
       ChatFileAccess.debugResetProcessMemory();
       // Establish a fresh completed grant before the independent decode race.
       await tester.runAsync(() => ChatFileAccess.resolve(url));
-      provider = AuthorizedFileImageProvider(url);
       allowReplacement = false;
       calls = 0;
       if (const bool.fromEnvironment('CHAT_REENTRY_GATE_QA')) {
@@ -223,9 +222,11 @@ void main() {
         stream.removeListener(listener);
         info.dispose();
         AuthorizedFileImageProvider.debugAuthorize = null;
-        provider = AuthorizedFileImageProvider(url);
-
       }
+      // Start the stalled-network scenario with the durable grant but no
+      // in-memory URL lease, independently of the optional account switch.
+      ChatFileAccess.debugResetProcessMemory();
+      provider = AuthorizedFileImageProvider(url);
     }
     expect(await tester.runAsync(() => qaPrewarmLocalImage(url, current: () => true)), isTrue);
     expect(PaintingBinding.instance.imageCache.containsKey(provider), isTrue);

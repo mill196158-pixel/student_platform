@@ -16,6 +16,7 @@ import 'package:student_platform/src/core/online_side_effect_barrier.dart';
 import 'package:student_platform/src/navigation/root_nav.dart';
 import 'package:student_platform/src/services/push/push_notification_service.dart';
 import 'package:student_platform/src/ui/chats/direct_chat_screen.dart';
+import 'package:student_platform/src/ui/info/info_screen.dart';
 import 'package:student_platform/src/ui/notifications/in_app_toast_host.dart';
 import 'package:student_platform/src/ui/notifications/notification_center_sheet.dart';
 import 'package:student_platform/src/ui/notifications/push_session_host.dart';
@@ -254,6 +255,12 @@ class _FixtureState extends State<_Fixture> {
                 ),
               if (_foregroundRoutes && signedIn) ...[
                 FilledButton(onPressed: _openChat, child: const Text('Open test conversation')),
+                FilledButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(builder: (_) => const InfoScreen()),
+                  ),
+                  child: const Text('Open test materials'),
+                ),
                 TextButton(onPressed: _switchAccount, child: const Text('Switch test student')),
               ],
             ],

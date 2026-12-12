@@ -21,6 +21,24 @@ int? dmReceiptTicks({
   return 1;
 }
 
+/// Server timestamps are UTC and optimistic echoes may already be local.
+String localMessageTime(DateTime timestamp) {
+  final local = timestamp.toLocal();
+  return '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
+}
+
+String localChatSummaryTime(DateTime? timestamp, {DateTime? now}) {
+  if (timestamp == null) return '';
+  final local = timestamp.toLocal();
+  final today = now?.toLocal() ?? DateTime.now();
+  if (local.year == today.year &&
+      local.month == today.month &&
+      local.day == today.day) {
+    return localMessageTime(local);
+  }
+  return '${local.day.toString().padLeft(2, '0')}.${local.month.toString().padLeft(2, '0')}';
+}
+
 String formatMessageTimeLabel({
   required String time,
   required bool isMe,

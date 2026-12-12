@@ -495,23 +495,7 @@ class _ChatTabState extends State<ChatTab>
     }
 
     // Поиск по времени (часы:минуты)
-    final timeStr =
-        '${m.at.hour.toString().padLeft(2, '0')}:${m.at.minute.toString().padLeft(2, '0')}';
-    if (timeStr.contains(q)) return true;
-
-    // Поиск по дате (если введена дата)
-    if (q.contains(':') && q.length <= 5) {
-      // Это похоже на время
-      final timeParts = q.split(':');
-      if (timeParts.length == 2) {
-        final hour = timeParts[0];
-        final minute = timeParts[1];
-        if (m.at.hour.toString().padLeft(2, '0') == hour &&
-            m.at.minute.toString().padLeft(2, '0') == minute) {
-          return true;
-        }
-      }
-    }
+    if (ChatSearchController.matchesTime(m, q)) return true;
 
     // Поиск по частичному совпадению слов
     final words = q.split(' ');

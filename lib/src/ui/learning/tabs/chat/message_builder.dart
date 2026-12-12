@@ -7,6 +7,7 @@ import 'assignment_bubble.dart';
 import 'file_message_bubble.dart';
 import 'multi_file_bubble.dart';
 import 'message_bubble.dart';
+import 'message_receipt.dart';
 import 'topics/topic_selection_card.dart';
 
 typedef Bubble = Widget;
@@ -63,15 +64,9 @@ class _ForwardInfoTile extends StatelessWidget {
   final ForwardItemModel item;
   const _ForwardInfoTile({required this.item});
 
-  String _fmt(DateTime dt) {
-    final now = DateTime.now();
-    final same =
-        dt.year == now.year && dt.month == now.month && dt.day == now.day;
-    if (same) {
-      final hh = dt.hour.toString().padLeft(2, '0');
-      final mm = dt.minute.toString().padLeft(2, '0');
-      return '$hh:$mm';
-    }
+  String _fmt(DateTime timestamp) {
+    final dt = timestamp.toLocal();
+    if (DateUtils.isSameDay(dt, DateTime.now())) return localMessageTime(dt);
     final dd = dt.day.toString().padLeft(2, '0');
     final mo = dt.month.toString().padLeft(2, '0');
     return '$dd.$mo ${dt.year}';

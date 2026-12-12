@@ -362,12 +362,18 @@ void main() {
 
       Future<void> showSubjectAction(String label) async {
         final subject = find.byType(SubjectInfoScreen);
-        final scrollable = find
-            .descendant(of: subject, matching: find.byType(Scrollable))
-            .first;
+        // The route is mounted before its cache/network bootstrap swaps the
+        // loading indicator for the subject's vertical list.
+        final lists = find.descendant(
+          of: subject,
+          matching: find.byWidgetPredicate(
+              (w) => w is Scrollable && w.axisDirection == AxisDirection.down),
+        );
+        await wait(() => lists.evaluate().isNotEmpty,
+            'Subject content did not load for $label');
         await t.scrollUntilVisible(
             find.descendant(of: subject, matching: find.text(label)), 200,
-            scrollable: scrollable, maxScrolls: 25);
+            scrollable: lists.first, maxScrolls: 25);
         await t.pump(const Duration(milliseconds: 150));
       }
 

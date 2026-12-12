@@ -4,6 +4,7 @@ import 'package:student_platform/src/core/qa_no_automatic_writes.dart';
 import 'package:student_platform/src/core/single_flight_initialization.dart';
 import 'package:student_platform/src/core/online_side_effect_barrier.dart';
 import 'guarded_push_open.dart';
+import 'app_notifications_api.dart';
 import 'guarded_push_hint.dart';
 import 'guarded_push_qa_route.dart';
 
@@ -106,6 +107,21 @@ class PushNotificationService {
     }
   }
 
+  // The native service may receive an already dispatched FCM after logout,
+  // even when Flutter is no longer running. Bind in session order, before
+  // waiting on Firebase or the network, on the serial notifications channel.
+  Future<void> _bindAndroidOwner(String? userId) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await const MethodChannel('student_platform/notifications')
+          .invokeMethod<void>('bindNotificationOwner', userId);
+    } on PlatformException {
+      if (kDebugMode) debugPrint('[Push] Unable to persist notification owner');
+    } on MissingPluginException {
+      // Older Android hosts only support delivered-notification reconciliation.
+    }
+  }
+
   Future<void> onAuthenticated(BuildContext? context,
       {OnlineSideEffectBarrier? barrier, bool Function()? isCurrent}) async {
     if (qaNoAutomaticWrites) return;
@@ -129,6 +145,9 @@ class PushNotificationService {
       return _registerCurrentToken(isCurrent: sameSession);
     });
     PushNavigation.markReady();
+    if (!sameSession()) return;
+    await _bindAndroidOwner(userId);
+    if (!sameSession()) return;
 
     await bootstrapFirebase();
     if (!_firebaseReady || !sameSession()) return;
@@ -164,6 +183,9 @@ class PushNotificationService {
           current?.accessToken == original?.accessToken &&
           current?.refreshToken == original?.refreshToken;
     }
+    if (!sameOwner()) return;
+    await _bindAndroidOwner(null);
+    if (!sameOwner()) return;
     try {
       if (_localReady) await _local.cancelAll();
       if (!sameOwner()) return;
@@ -330,7 +352,8 @@ class PushNotificationService {
     final initial = await FirebaseMessaging.instance.getInitialMessage();
     if (initial == null || _isReadControl(initial) || !sameSession()) return;
     final payload = PushPayload.tryParse(initial.data);
-    if (payload == null) return;
+    if (payload == null ||
+        !payload.isForUser(Supabase.instance.client.auth.currentUser?.id)) return;
     if (_strictPushGuard) {
       final barrier = _guardedBarrier;
       if (barrier != null && sameSession()) _guardedPending = (payload, barrier);
@@ -363,7 +386,8 @@ class PushNotificationService {
     // FCM can arrive after the notification was read on another device.
     // Verify the current recipient before presenting a delayed OS payload.
     final uid = Supabase.instance.client.auth.currentUser?.id;
-    if (uid == null) return;
+    final addressedTo = message.data['recipient_id'];
+    if (uid == null || (addressedTo != null && addressedTo != uid)) return;
     if (payload?.notificationId != null) {
       try {
         final row = await Supabase.instance.client
@@ -424,7 +448,8 @@ class PushNotificationService {
     if (_isReadControl(message)) return;
     if (!(isCurrent?.call() ?? true)) return;
     final payload = PushPayload.tryParse(message.data);
-    if (payload == null) return;
+    if (payload == null ||
+        !payload.isForUser(Supabase.instance.client.auth.currentUser?.id)) return;
     if (_strictPushGuard) {
       await openGuardedPayload(payload);
       return;
@@ -445,7 +470,8 @@ class PushNotificationService {
     final session = client.auth.currentSession;
     final user = session?.user.id;
     final id = payload.notificationId;
-    if (barrier == null || guard == null || user == null || session == null) return;
+    if (barrier == null || guard == null || user == null || session == null ||
+        !payload.isForUser(user)) return;
     bool current() => barrier.isOpen && identical(_guardedBarrier, barrier) &&
         guard() && identical(Supabase.instance.client, client) &&
         client.auth.currentSession?.user.id == user &&
@@ -466,16 +492,28 @@ class PushNotificationService {
               : null);
       return;
     }
+    late final Map<String, dynamic> verified;
     await openVerifiedPush(barrier: barrier, isCurrent: current, verify: () async {
       try {
-        final row = await Supabase.instance.client.from('app_notifications')
-            .select('id,recipient_id,deleted_at').eq('id', id)
+        final row = await client.from('app_notifications')
+            .select('id,recipient_id,deleted_at,read_at,event_type,data').eq('id', id)
             .eq('recipient_id', user).maybeSingle();
-        return row != null && row['deleted_at'] == null && row['recipient_id'] == user;
+        if (row == null || row['id'] != id || row['deleted_at'] != null ||
+            row['recipient_id'] != user) return false;
+        verified = row;
+        return true;
       } catch (_) { return false; }
     }, open: () async {
         final context = rootNavigatorContext;
         if (context == null || !context.mounted || !current()) return;
+        if (await consumeVisibleChatTap(
+          payload: payload,
+          row: verified,
+          owner: user,
+          isCurrent: current,
+          markRead: AppNotificationsApi(client: client).markRead,
+        )) return;
+        if (!current() || !context.mounted) return;
         await PushNavigation.handle(context, payload, force: true,
             isCurrent: current, barrier: barrier);
     });
@@ -532,7 +570,8 @@ class PushNotificationService {
           const InitializationSettings(android: androidInit, iOS: iosInit),
       onDidReceiveNotificationResponse: (response) {
         final parsed = PushPayload.tryParseLocalPayload(response.payload);
-        if (parsed == null) return;
+        if (parsed == null ||
+            !parsed.isForUser(Supabase.instance.client.auth.currentUser?.id)) return;
         if (_strictPushGuard) {
           unawaited(openGuardedPayload(parsed));
           return;

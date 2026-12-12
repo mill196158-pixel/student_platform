@@ -46,7 +46,12 @@ class PushNavigation {
 
   static void markReady() => _ready = true;
 
-  static void markNotReady() => _ready = false;
+  static void markNotReady() {
+    _ready = false;
+    _pending = null;
+    _lastOpenedKey = null;
+    _lastOpenedAt = null;
+  }
 
   static void stash(PushPayload payload) {
     _pending = payload;
@@ -62,6 +67,10 @@ class PushNavigation {
   }) async {
     bool current() {
       try {
+        if (payload.raw.containsKey('recipient_id') &&
+            !payload.isForUser(Supabase.instance.client.auth.currentUser?.id)) {
+          return false;
+        }
         return isCurrent?.call() ?? true;
       } catch (_) {
         return false;
@@ -149,6 +158,7 @@ class PushNavigation {
   static Future<void> flushPending(BuildContext context) async {
     final pending = _pending;
     if (pending == null) return;
+    _pending = null;
     await handle(context, pending, fromColdStart: true);
   }
 

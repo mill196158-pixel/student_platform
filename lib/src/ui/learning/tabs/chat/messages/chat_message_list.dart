@@ -351,7 +351,9 @@ class ChatMessageList extends StatelessWidget {
             // Определяем, нужен ли разделитель даты (сравниваем с предыдущим по времени сообщением)
             final visibleIndex = positions[_cardIdentity(m, currentUserId)] ?? -1;
             final previous = visibleIndex > 0 ? shownMessages[visibleIndex - 1] : null;
-            final bool isNewDay = previous == null || !_isSameDay(previous.at, m.at);
+            final localAt = m.at.toLocal();
+            final time = localMessageTime(localAt);
+            final isNewDay = !DateUtils.isSameDay(previous?.at.toLocal(), localAt);
 
             // reply preview (покажем имя файла, если отвечаем на файл)
             final reply = m.replyToId != null
@@ -402,11 +404,11 @@ class ChatMessageList extends StatelessWidget {
                 ? false
                 : hideSenderIdentity
                     ? false
-                    : (forceHideAvatars ? false : (visibleIndex <= 0 || _shouldShowAvatar(shownMessages, visibleIndex)));
+                    : (forceHideAvatars ? false : (isNewDay || _shouldShowAvatar(shownMessages, visibleIndex)));
             final reserveAvatarSpaceForChip =
                 !isMine && !hideSenderIdentity && !noAvatarSpacing;
             final isGroupedWithPrevious =
-                visibleIndex > 0 && !_shouldShowAvatar(shownMessages, visibleIndex);
+                !isNewDay && !_shouldShowAvatar(shownMessages, visibleIndex);
 
             final receiptTicks = dmReceiptTicks(
               isMine: isMine,
@@ -428,7 +430,7 @@ class ChatMessageList extends StatelessWidget {
               showAuthorLine: hideSenderIdentity
                   ? false
                   : (!hideAuthorLine && shouldShowSender),
-              time: _time(m.at),
+              time: time,
               onLongPress: null,
               onReply: () => onReply(m),
               onReplyTap: onReplyTap,
@@ -460,7 +462,7 @@ class ChatMessageList extends StatelessWidget {
               showAuthorLine: hideSenderIdentity
                   ? false
                   : (!hideAuthorLine && shouldShowSender),
-              time: _time(m.at),
+              time: time,
               onLongPress: null,
               onReply: () => onReply(m),
               onReplyTap: onReplyTap,
@@ -504,8 +506,8 @@ class ChatMessageList extends StatelessWidget {
               children.add(
                 DateSeparator(
                     key:
-                        ValueKey('date-${m.at.year}-${m.at.month}-${m.at.day}'),
-                    date: m.at),
+                        ValueKey('date-${localAt.year}-${localAt.month}-${localAt.day}'),
+                    date: localAt),
               );
             }
 
@@ -629,16 +631,6 @@ class ChatMessageList extends StatelessWidget {
     );
       },
     );
-  }
-
-  String _time(DateTime dt) {
-    final h = dt.hour.toString().padLeft(2, '0');
-    final m = dt.minute.toString().padLeft(2, '0');
-    return '$h:$m';
-  }
-
-  bool _isSameDay(DateTime a, DateTime b) {
-    return a.year == b.year && a.month == b.month && a.day == b.day;
   }
 
   bool _isNeverCollapsedType(Message m) {

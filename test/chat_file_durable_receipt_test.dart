@@ -188,6 +188,13 @@ void main() {
     mode = 'allow';
     await ChatFileAccess.resolve(url);
     expect(await File('${data.path}.pending').exists(), isFalse);
+    // Returning online restores the same bytes for a later cache-only visit.
+    ChatFileAccess.debugResetProcessMemory();
+    mode = 'offline';
+    var pending = false;
+    expect(await ChatFileAccess.readCachedOnly(url,
+        permit: () => true, onPendingRevalidation: () => pending = true), [1, 2, 3]);
+    expect(pending, isFalse);
     // If a per-file deny marker cannot be written, the owner directory is
     // quarantined so restart cannot expose the old grant. Bytes stay intact.
     mode = 'allow';

@@ -7,6 +7,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/ui/chats/data/chat_archive_api.dart';
 import 'package:student_platform/src/ui/chats/direct_chat_screen.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/message_receipt.dart';
 import 'package:student_platform/src/ui/learning/models/team.dart';
 import 'package:student_platform/src/ui/learning/state/team_cubit.dart';
 import 'package:student_platform/src/ui/learning/team_details_screen.dart';
@@ -382,7 +383,7 @@ class _ArchiveRow extends StatelessWidget {
     final onSurface = theme.colorScheme.onSurface;
     final onSurfaceVar = onSurface.withValues(alpha: 0.68);
     final isAcademic = data.archiveType == 'academic';
-    final time = data.lastTime != null ? _formatTime(data.lastTime!) : '';
+    final time = localChatSummaryTime(data.lastTime);
     final subtitle = isAcademic
         ? (data.semesterLabel?.isNotEmpty == true
             ? data.semesterLabel!
@@ -472,18 +473,6 @@ class _ArchiveRow extends StatelessWidget {
         ),
       ),
     );
-  }
-
-  String _formatTime(DateTime dt) {
-    final now = DateTime.now();
-    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
-      final hh = dt.hour.toString().padLeft(2, '0');
-      final mm = dt.minute.toString().padLeft(2, '0');
-      return '$hh:$mm';
-    }
-    final dd = dt.day.toString().padLeft(2, '0');
-    final mo = dt.month.toString().padLeft(2, '0');
-    return '$dd.$mo';
   }
 
   String _formatLongDate(DateTime dt) {

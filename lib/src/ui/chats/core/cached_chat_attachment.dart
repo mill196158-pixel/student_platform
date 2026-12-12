@@ -49,6 +49,9 @@ class _CachedChatAttachmentState extends State<CachedChatAttachment> {
   LocalHistoryEntry? _history;
   Listenable? _changes;
   late Future<Uint8List?> _bytes;
+  bool _requiresConnection = false;
+  static const _connectionHint =
+      'Для проверки доступа подключитесь к сети и снова откройте чат.';
   Future<SourceBoundDocumentBridge?>? _sourceBridge;
   bool _sourceDispatchInFlight = false;
   bool get _sourceEnabled => sourceDocumentFenceEnabled() &&
@@ -74,6 +77,7 @@ class _CachedChatAttachmentState extends State<CachedChatAttachment> {
   void _bind() {
     _changes?.removeListener(_onAccessChanged);
     final revision = ++_revision;
+    _requiresConnection = false;
     _expanded = false;
     final oldHistory = _history;
     _history = null;
@@ -106,7 +110,10 @@ class _CachedChatAttachmentState extends State<CachedChatAttachment> {
       }
       _bytes = () async { return (await _sourceBridge)?.read(); }();
     } else if (debugRead == null && debugBeforeRead == null) {
-      _bytes = ChatFileAccess.readCachedOnly(url, permit: current);
+      _bytes = ChatFileAccess.readCachedOnly(url, permit: current,
+          onPendingRevalidation: () {
+            if (current()) _requiresConnection = true;
+          });
     } else {
       _bytes = () async {
         await debugBeforeRead?.call();
@@ -250,13 +257,20 @@ class _CachedChatAttachmentState extends State<CachedChatAttachment> {
               } else if (bytes == null) {
                 if (_sourceEnabled) setState(_bind);
                 ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                  const SnackBar(content: Text('Локальная копия недоступна.')));
+                  SnackBar(content: Text(_requiresConnection
+                      ? _connectionHint : 'Локальная копия недоступна.')));
               } else {
                 _openDocument(revision);
               }
             });
         }
-        if (bytes == null) return Text('Вложение: ${widget.file.fileName}');
+        if (bytes == null) {
+          final pending = _requiresConnection &&
+              snapshot.connectionState == ConnectionState.done;
+          return Text(pending
+              ? '${widget.file.fileName}\n$_connectionHint'
+              : 'Вложение: ${widget.file.fileName}');
+        }
         void closeViewer() {
           _expanded = false;
           final history = _history;

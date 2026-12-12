@@ -18,6 +18,7 @@ import '../../../state/team_cubit.dart';
 import '../../../utils/chat_clipboard_copy.dart';
 import '../../../widgets/file_card.dart';
 import '../message_builder.dart';
+import '../message_receipt.dart';
 import '../models/chat_card_envelope.dart';
 
 enum _ChatActionsResultKind {
@@ -254,7 +255,7 @@ class ChatActions {
         final w = mq.size.width;
         final h = mq.size.height;
         final safeTop = mq.padding.top + 8;
-        final safeBottom = mq.padding.bottom + 8;
+        final safeBottom = math.max(mq.padding.bottom, mq.viewInsets.bottom) + 8;
 
         // Геометрия
         const gapBubble = 4.0;
@@ -281,7 +282,15 @@ class ChatActions {
         final tilesCount = labels.length;
         final actionsFullH = tilesCount * tileH;
 
-        final noRect = targetRect == null;
+        // A text-only anchor cannot contain the cloned bubble. A tall message
+        // can also leave no space for the reactions and actions on either side.
+        final needed = gapBubble + reactionH + gapBetween + actionsFullH;
+        final noRect = targetRect == null ||
+            !targetRect.isFinite ||
+            targetRect.width <= 0 ||
+            targetRect.height < kMinInteractiveDimension ||
+            (targetRect.top - safeTop < needed &&
+                h - safeBottom - targetRect.bottom - 8 < needed);
 
         return BlocProvider.value(
           value: context.read<TeamCubit>(),
@@ -503,10 +512,14 @@ class ChatActions {
     );
     final double pillW = 300.0.clamp(160.0, panelMaxW);
 
-    final totalH = reactionH + gapBetween + actionsFullH;
+    final actionsHeight = math.min(
+      actionsFullH,
+      math.max(0.0, screenH - safeTop - safeBottom - 16 - reactionH - gapBetween),
+    );
+    final totalH = reactionH + gapBetween + actionsHeight;
     final anchor = fallbackPosition ?? Offset(screenW / 2, screenH / 2);
     final top = (anchor.dy - totalH / 2)
-        .clamp(safeTop + 8, screenH - safeBottom - totalH - 8)
+        .clamp(safeTop + 8, math.max(safeTop + 8, screenH - safeBottom - totalH - 8))
         .toDouble();
 
     final pillLeft =
@@ -518,7 +531,7 @@ class ChatActions {
       bubbleRect: Rect.zero,
       reactionRect: Rect.fromLTWH(pillLeft, top, pillW, reactionH),
       actionsRect: Rect.fromLTWH(
-          actionsLeft, top + reactionH + gapBetween, actionsW, actionsFullH),
+          actionsLeft, top + reactionH + gapBetween, actionsW, actionsHeight),
       showClone: false,
       message: message,
       replyPreview: replyPreview,
@@ -962,6 +975,7 @@ class _ContextActionsMenuState extends State<_ContextActionsMenu> {
         ? Colors.white.withValues(alpha: 0.10)
         : Colors.black.withValues(alpha: 0.07);
     final contentHeight = widget.actions.length * _contextMenuItemHeight;
+    final scrollable = contentHeight > widget.maxHeight;
 
     return SizedBox(
       width: widget.width,
@@ -972,6 +986,7 @@ class _ContextActionsMenuState extends State<_ContextActionsMenu> {
           child: Listener(
             behavior: HitTestBehavior.opaque,
             onPointerDown: (event) {
+              if (scrollable) return;
               _pointerActive = true;
               _selectAtPosition(event.position, haptic: false);
             },
@@ -1003,39 +1018,49 @@ class _ContextActionsMenuState extends State<_ContextActionsMenu> {
               ),
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(14),
-                child: SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(),
-                  child: SizedBox(
-                    height: contentHeight,
-                    child: Stack(
-                      children: [
-                        if (selectedIndex != null)
-                          AnimatedPositioned(
-                            duration: const Duration(milliseconds: 130),
-                            curve: Curves.easeOutCubic,
-                            left: 5,
-                            right: 5,
-                            top: selectedIndex * _contextMenuItemHeight + 4,
-                            height: _contextMenuItemHeight - 8,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: highlightColor,
-                                borderRadius: BorderRadius.circular(10),
+                child: GestureDetector(
+                  // A raw pointer release after a scroll must not run a command.
+                  // Let the scroll view compete for taps only when it can move.
+                  onTapUp: scrollable
+                      ? (details) {
+                          final index = _hitTest(details.globalPosition);
+                          if (index != null) _activateSelected(index);
+                        }
+                      : null,
+                  child: SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(),
+                    child: SizedBox(
+                      height: contentHeight,
+                      child: Stack(
+                        children: [
+                          if (selectedIndex != null)
+                            AnimatedPositioned(
+                              duration: const Duration(milliseconds: 130),
+                              curve: Curves.easeOutCubic,
+                              left: 5,
+                              right: 5,
+                              top: selectedIndex * _contextMenuItemHeight + 4,
+                              height: _contextMenuItemHeight - 8,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: highlightColor,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
                               ),
                             ),
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (var i = 0; i < widget.actions.length; i++)
+                                _ContextMenuItemTile(
+                                  key: _itemKeys[i],
+                                  action: widget.actions[i],
+                                  selected: selectedIndex == i,
+                                ),
+                            ],
                           ),
-                        Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            for (var i = 0; i < widget.actions.length; i++)
-                              _ContextMenuItemTile(
-                                key: _itemKeys[i],
-                                action: widget.actions[i],
-                                selected: selectedIndex == i,
-                              ),
-                          ],
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1283,8 +1308,7 @@ class _OverlayStack extends StatelessWidget {
                           m: message,
                           showAvatar: false,
                           reserveAvatarSpace: false,
-                          time:
-                              '${message.at.hour.toString().padLeft(2, '0')}:${message.at.minute.toString().padLeft(2, '0')}',
+                          time: localMessageTime(message.at),
                           onLongPress: null,
                           onReply: () {},
                           onReplyTap: (id) {},

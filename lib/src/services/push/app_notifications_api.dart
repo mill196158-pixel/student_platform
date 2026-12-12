@@ -128,10 +128,13 @@ class AppNotificationsApi {
     dismiss({id});
   }
 
-  Future<void> markAllRead() async {
+  Future<void> markAllRead({Set<String> visibleUnreadIds = const {}}) async {
     final dismiss = _captureDismiss();
+    // A newer banner can arrive between the commit and its response. Dismiss
+    // only rows already in this inbox, then let the push host reconcile others.
+    final before = Set<String>.unmodifiable(visibleUnreadIds);
     await _sb.rpc('mark_all_notifications_read');
-    dismiss(null);
+    dismiss(before);
   }
 
   /// Keeps the notification-center badge in sync with the chat read cursor.

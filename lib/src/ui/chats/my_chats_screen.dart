@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:async';
 import 'package:student_platform/src/core/qa_no_automatic_writes.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -16,6 +17,7 @@ import 'package:student_platform/src/services/push/chat_read_progress.dart';
 import 'package:student_platform/src/services/push/push_navigation.dart';
 import 'package:student_platform/src/ui/chats/archive_screen.dart';
 import 'package:student_platform/src/ui/chats/direct_chat_screen.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/message_receipt.dart';
 import 'package:student_platform/src/ui/chats/dm_title.dart';
 import 'package:student_platform/src/ui/chats/core/i_chat_service.dart'
     show ChatMode;
@@ -74,11 +76,13 @@ class _MyChatsScreenState extends State<MyChatsScreen>
   bool _startedOnline = false;
   AuthSessionScope? _observedScope;
   AuthOperationScope? _visibleOwner;
+  PopupRoute<dynamic>? _peekDialog;
   bool get _cacheOnly =>
       widget.cachedStore != null || widget.cachedCapabilities != null;
 
   List<_ChatSummary> _all = [];
   List<_ChatSummary> _visible = [];
+  final _searchController = TextEditingController();
   String _query = '';
   String? _forwardSelection;
   bool _resolvingForwardRecipient = false;
@@ -94,7 +98,6 @@ class _MyChatsScreenState extends State<MyChatsScreen>
 
   bool _hydrated = false; // есть ли быстрый кеш на старте
   Timer? _searchDebounce;
-  Timer? _filterDebounce; // ➜ NEW: дебаунс фильтра
   StreamSubscription? _sub; // ➜ NEW: на случай подписки
 
   // универсальный безопасный setState
@@ -154,11 +157,13 @@ class _MyChatsScreenState extends State<MyChatsScreen>
     final next = _observedScope?.capture();
     if (next == _visibleOwner) return;
     _visibleOwner = next;
+    _removePeekDialog();
     _summaryRevision++;
     _reloadDebounce?.cancel();
     _channel?.unsubscribe();
     _channel = null;
     setState(() {
+      _resetSearchForSession();
       _all = [];
       _visible = [];
       _hydrated = false;
@@ -185,9 +190,11 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       return;
     // Session-mode transitions require a fresh route and a fresh permit.
     _boundaryInvalidated = true;
+    _removePeekDialog();
     _observedScope?.removeListener(_onOwnerChanged);
     _observedScope = null;
     _summaryRevision++;
+    _resetSearchForSession();
     _all = [];
     _visible = [];
     _hydrated = false;
@@ -206,6 +213,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
 
   @override
   void dispose() {
+    _removePeekDialog();
     _observedScope?.removeListener(_onOwnerChanged);
     _summaryRevision++;
     if (_cacheOnly)
@@ -219,10 +227,9 @@ class _MyChatsScreenState extends State<MyChatsScreen>
     _channel?.unsubscribe();
     _channel = null;
     _searchDebounce?.cancel();
-    _filterDebounce?.cancel();
+    _searchController.dispose();
     _sub?.cancel();
     _searchDebounce = null;
-    _filterDebounce = null;
     _sub = null;
     super.dispose();
   }
@@ -260,6 +267,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       final me = sb.auth.currentUser?.id;
       if (me == null || me.isEmpty) {
         _safeSetState(() {
+          _resetSearchForSession();
           _all = [];
           _visible = [];
           _hydrated = true;
@@ -438,10 +446,16 @@ class _MyChatsScreenState extends State<MyChatsScreen>
           if (!current(card)) return;
           // The card is hidden in the chat as well. The summary RPC does not
           // provide an earlier visible message, so leave its preview empty.
-          setState(() => byCard[card]!.verifiedPreview = '');
+          setState(() {
+            byCard[card]!.verifiedPreview = '';
+            if (_query.isNotEmpty) _applyFilter();
+          });
         }, onAvailable: (card) {
           if (!current(card)) return;
-          setState(() => byCard[card]!.verifiedPreview = null);
+          setState(() {
+            byCard[card]!.verifiedPreview = null;
+            if (_query.isNotEmpty) _applyFilter();
+          });
         });
   }
 
@@ -562,7 +576,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
     }
   }
 
-  Future<void> _togglePinChat(_ChatSummary c) async {
+  Future<void> _togglePinChat(_ChatSummary c, AuthOperationScope owner) async {
     final idx =
         _all.indexWhere((e) => _summaryIdentity(e) == _summaryIdentity(c));
     if (idx == -1) return;
@@ -576,14 +590,15 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       _all.sort(_compareChats);
       _applyFilter();
     });
-    await _saveCache(_all);
+    await _saveCache(_all, owner: owner.userId);
+    if (!_peekOwnerCurrent(owner)) return;
 
     final chatId = c.chatId;
     if (chatId == null || chatId.isEmpty)
       return; // без chatId — только локально
 
     final ok = await _updateChatUserPinned(chatId: chatId, isPinned: next);
-    if (ok || !mounted) return;
+    if (ok || !_peekOwnerCurrent(owner)) return;
 
     _safeSetState(() {
       final i =
@@ -593,14 +608,14 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       _all.sort(_compareChats);
       _applyFilter();
     });
-    await _saveCache(_all);
-    if (!mounted) return;
+    await _saveCache(_all, owner: owner.userId);
+    if (!mounted || !_peekOwnerCurrent(owner)) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Не удалось закрепить')),
     );
   }
 
-  Future<void> _toggleMuteChat(_ChatSummary c) async {
+  Future<void> _toggleMuteChat(_ChatSummary c, AuthOperationScope owner) async {
     final idx =
         _all.indexWhere((e) => _summaryIdentity(e) == _summaryIdentity(c));
     if (idx == -1) return;
@@ -613,14 +628,15 @@ class _MyChatsScreenState extends State<MyChatsScreen>
           '[MyChatsScreen] toggleMute chat=${maskDebugId(c.chatId)} muted=$next');
       _applyFilter();
     });
-    await _saveCache(_all);
+    await _saveCache(_all, owner: owner.userId);
+    if (!_peekOwnerCurrent(owner)) return;
 
     final chatId = c.chatId;
     if (chatId == null || chatId.isEmpty)
       return; // без chatId — только локально
 
     final ok = await _updateChatUserMuted(chatId: chatId, isMuted: next);
-    if (ok || !mounted) return;
+    if (ok || !_peekOwnerCurrent(owner)) return;
 
     _safeSetState(() {
       final i =
@@ -629,8 +645,8 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       _all[i].muted = prev;
       _applyFilter();
     });
-    await _saveCache(_all);
-    if (!mounted) return;
+    await _saveCache(_all, owner: owner.userId);
+    if (!mounted || !_peekOwnerCurrent(owner)) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Не удалось изменить звук')),
     );
@@ -682,7 +698,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
     }
   }
 
-  Future<void> _archivePersonalChat(_ChatSummary c) async {
+  Future<void> _archivePersonalChat(_ChatSummary c, AuthOperationScope owner) async {
     final chatId = c.chatId;
     if (chatId == null || chatId.isEmpty || !c.isDm) return;
     try {
@@ -690,28 +706,27 @@ class _MyChatsScreenState extends State<MyChatsScreen>
         chatId: chatId,
         archived: true,
       );
-      if (!mounted) return;
+      if (!_peekOwnerCurrent(owner)) return;
       _safeSetState(() {
         _all.removeWhere((e) => e.chatId == chatId);
         _applyFilter();
       });
-      await _saveCache(_all);
+      await _saveCache(_all, owner: owner.userId);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !_peekOwnerCurrent(owner)) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Не удалось отправить в архив')),
       );
     }
   }
 
-  Future<void> _hidePersonalChat(_ChatSummary c) async {
+  Future<void> _hidePersonalChat(_ChatSummary c, AuthOperationScope owner) async {
     final chatId = c.chatId;
     if (chatId == null || chatId.isEmpty || !c.isDm) return;
 
-    final scope = AuthSessionScopeHost.maybeRead(context);
-    final owner = scope?.capture();
-    if (scope == null || owner == null) return;
-    final confirmed = await showDialog<bool>(
+    final scope = _observedScope;
+    if (scope == null || !_peekOwnerCurrent(owner)) return;
+    final confirmed = await _pushPeekDialog(DialogRoute<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Удалить переписку у себя?'),
@@ -732,20 +747,20 @@ class _MyChatsScreenState extends State<MyChatsScreen>
           ),
         ],
       ),
-    );
-    if (!mounted || confirmed != true || !scope.isCurrent(owner)) return;
+    ));
+    if (confirmed != true || !_peekOwnerCurrent(owner)) return;
 
     try {
       await ChatArchiveApi.hidePersonalChatForMe(
           chatId: chatId, scope: scope, owner: owner);
-      if (!mounted || !scope.isCurrent(owner)) return;
+      if (!_peekOwnerCurrent(owner)) return;
       _safeSetState(() {
         _all.removeWhere((e) => e.chatId == chatId);
         _applyFilter();
       });
-      await _saveCache(_all);
+      await _saveCache(_all, owner: owner.userId);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !_peekOwnerCurrent(owner)) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Не удалось удалить переписку')),
       );
@@ -978,13 +993,15 @@ class _MyChatsScreenState extends State<MyChatsScreen>
   Future<void> _confirmForwardRecipient(_ChatSummary recipient) async {
     if (_resolvingForwardRecipient) return;
     final route = ModalRoute.of(context);
+    final owner = _visibleOwner;
     final selection = _summaryIdentity(recipient);
     bool current() => mounted &&
         route?.isCurrent == true &&
         !_boundaryInvalidated &&
+        identical(owner, _visibleOwner) &&
         (widget.pickIsCurrent?.call() ?? false) &&
         _forwardSelection == selection &&
-        _all.any((summary) => _summaryIdentity(summary) == selection);
+        _visible.any((summary) => _summaryIdentity(summary) == selection);
 
     if (!current()) return;
     FocusScope.of(context).unfocus();
@@ -1055,12 +1072,13 @@ class _MyChatsScreenState extends State<MyChatsScreen>
         );
       }
     } finally {
-      if (mounted) setState(() => _resolvingForwardRecipient = false);
+      if (mounted && identical(owner, _visibleOwner)) {
+        setState(() => _resolvingForwardRecipient = false);
+      }
     }
   }
 
-  Future<void> _openChat(_ChatSummary c) async {
-    Navigator.of(context).pop();
+  Future<void> _openChat(_ChatSummary c, AuthOperationScope owner) async {
     if (c.isDm && (c.peerId?.isNotEmpty ?? false)) {
       await Navigator.of(context).push(
         MaterialPageRoute(
@@ -1075,7 +1093,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
           ),
         ),
       );
-      await _refreshAfterReturningFromChat();
+      if (_peekOwnerCurrent(owner)) await _refreshAfterReturningFromChat();
       return;
     }
 
@@ -1087,44 +1105,69 @@ class _MyChatsScreenState extends State<MyChatsScreen>
         ),
       ),
     );
-    await _refreshAfterReturningFromChat();
+    if (_peekOwnerCurrent(owner)) await _refreshAfterReturningFromChat();
   }
 
-  Future<void> _markChatRead(_ChatSummary c) async {
+  Future<void> _markChatRead(_ChatSummary c, AuthOperationScope owner) async {
     final chatId = c.chatId;
-    final owner = captureChatReadOwner(context);
-    bool current() => mounted && !_cacheOnly && (owner?.current() ?? false);
-    Navigator.of(context).pop();
+    final permit = captureChatReadOwner(context);
+    bool current() => _peekOwnerCurrent(owner) && (permit?.current() ?? false);
+    if (!current()) return;
     setState(() {
       final idx =
           _all.indexWhere((e) => _summaryIdentity(e) == _summaryIdentity(c));
       if (idx != -1) _all[idx].unread = 0;
       _applyFilter();
     });
-    await _saveCache(_all);
+    await _saveCache(_all, owner: owner.userId);
     if (chatId != null && chatId.isNotEmpty && current()) {
       await _markChatReadServerSide(chatId, current);
-      if (current()) await _refreshUnreadFor(chatId);
+      if (current()) await _refreshUnreadFor(chatId, current);
     }
   }
 
+  void _resetSearchForSession() {
+    _searchDebounce?.cancel();
+    _searchController.clear();
+    _query = '';
+    _forwardSelection = null;
+    _resolvingForwardRecipient = false;
+  }
+
+  void _onSearchChanged(String text) {
+    _searchDebounce?.cancel();
+    final query = text.trim();
+    void apply() => _safeSetState(() {
+          _query = query;
+          _applyFilter();
+        });
+    // A hidden recipient must stop being actionable in the very same frame.
+    if (widget.pickMode || query.isEmpty) {
+      apply();
+    } else {
+      _searchDebounce = Timer(const Duration(milliseconds: 160), apply);
+    }
+  }
+
+  // Called during initial hydration or in the same setState as the new rows.
   void _applyFilter() {
-    if (!mounted) return;
-    _safeSetState(() {
-      if (_query.isEmpty) {
-        _visible = List.of(_all);
-      } else {
-        final q = _query.toLowerCase();
-        _visible = _all.where((c) {
-          return c.title.toLowerCase().contains(q) ||
-              (c.subtitle ?? '').toLowerCase().contains(q) ||
-              (c.lastAuthor ?? '').toLowerCase().contains(q) ||
-              (c.lastMsgPreview ?? '').toLowerCase().contains(q);
-        }).toList();
-      }
-      safeDebugLog(
-          '[MyChatsScreen] filter applied hasQuery=${_query.isNotEmpty} visible=${_visible.length} all=${_all.length}');
-    });
+    final query = _query.toLowerCase();
+    _visible = query.isEmpty
+        ? List.of(_all)
+        : _all.where((c) {
+            if (c.title.toLowerCase().contains(query) ||
+                (c.subtitle ?? '').toLowerCase().contains(query)) return true;
+            // Hidden and unverified previews must not leak via search hits.
+            if (c.verifiedPreview == '') return false;
+            return (c.lastAuthor ?? '').toLowerCase().contains(query) ||
+                (c.verifiedPreview ?? c.lastMsgPreview ?? '')
+                    .toLowerCase()
+                    .contains(query);
+          }).toList();
+    if (_forwardSelection != null &&
+        !_visible.any((row) => _summaryIdentity(row) == _forwardSelection)) {
+      _forwardSelection = null;
+    }
   }
 
   @override
@@ -1139,7 +1182,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
         theme.colorScheme.surfaceContainerHighest.withValues(alpha: .55);
     final dividerOpacity = isDark ? .24 : .35;
     final selectedRecipient = widget.pickMode
-        ? _all.where((summary) => _summaryIdentity(summary) == _forwardSelection).firstOrNull
+        ? _visible.where((summary) => _summaryIdentity(summary) == _forwardSelection).firstOrNull
         : null;
 
 
@@ -1193,24 +1236,25 @@ class _MyChatsScreenState extends State<MyChatsScreen>
           // компактный поиск
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
-            child: SizedBox(
-              height: 48,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
               child: TextField(
-                onChanged: (s) {
-                  _searchDebounce?.cancel();
-                  _searchDebounce =
-                      Timer(const Duration(milliseconds: 160), () {
-                    if (!mounted) return;
-                    _safeSetState(() {
-                      _query = s.trim();
-                      _applyFilter();
-                    });
-                  });
-                },
+                controller: _searchController,
+                onChanged: _onSearchChanged,
                 textInputAction: TextInputAction.search,
                 decoration: InputDecoration(
                   hintText: 'Поиск по чатам',
                   prefixIcon: const Icon(Icons.search, size: 20),
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Очистить поиск',
+                          icon: const Icon(Icons.close_rounded, size: 20),
+                          onPressed: () {
+                            _searchController.clear();
+                            _onSearchChanged('');
+                          },
+                        ),
                   isDense: true,
                   contentPadding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
@@ -1251,10 +1295,26 @@ class _MyChatsScreenState extends State<MyChatsScreen>
                             top: 4,
                             bottom: MediaQuery.of(context).padding.bottom + 12,
                           ),
-                          itemCount: _visible.length,
+                          itemCount: _visible.isEmpty && _hydrated
+                              ? 1
+                              : _visible.length,
                           separatorBuilder: (ctx, i) =>
                               _ThinDivider(opacity: dividerOpacity),
                           itemBuilder: (ctx, i) {
+                            if (_visible.isEmpty) {
+                              return Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Text(
+                                  _query.isEmpty
+                                      ? 'Пока нет чатов'
+                                      : 'Чаты не найдены',
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                  textAlign: TextAlign.center,
+                                ),
+                              );
+                            }
                             final c = _visible[i];
                             if (widget.pickMode) {
                               final key = _summaryIdentity(c);
@@ -1372,17 +1432,61 @@ class _MyChatsScreenState extends State<MyChatsScreen>
     );
   }
 
-  void _showPeek(_ChatSummary c, {Offset? pressPosition}) {
-    debugPrint('[MyChatsScreen] _showPeek: ${c.title}');
+  bool _peekOwnerCurrent(AuthOperationScope owner) =>
+      mounted &&
+      !_boundaryInvalidated &&
+      !_cacheOnly &&
+      _visibleOwner == owner &&
+      _observedScope?.matchesSession(
+          owner, Supabase.instance.client.auth.currentSession) == true;
 
-    showGeneralDialog(
-      context: context,
+  Future<T?> _pushPeekDialog<T>(PopupRoute<T> route) async {
+    _peekDialog = route;
+    try {
+      return await Navigator.of(context, rootNavigator: true).push(route);
+    } finally {
+      // A confirmation may already have replaced its originating preview.
+      if (identical(_peekDialog, route)) _peekDialog = null;
+    }
+  }
+
+  void _removePeekDialog() {
+    final route = _peekDialog;
+    if (route == null) return;
+    _peekDialog = null;
+    void remove() {
+      // Another dialog may be above the preview on the root navigator.
+      if (route.isActive) route.navigator?.removeRoute(route);
+    }
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => remove());
+    } else {
+      remove();
+    }
+  }
+
+  void _showPeek(_ChatSummary c, {Offset? pressPosition}) {
+    final owner = _visibleOwner;
+    if (owner == null || !_peekOwnerCurrent(owner) || !_visible.contains(c) ||
+        _peekDialog != null) return;
+
+    late final RawDialogRoute<void> route;
+    bool current() => identical(_peekDialog, route) &&
+        route.isActive && _peekOwnerCurrent(owner);
+    void act(Future<void> Function(_ChatSummary, AuthOperationScope) action) {
+      if (!current() || !route.isCurrent) return;
+      route.navigator!.pop();
+      if (_peekOwnerCurrent(owner)) unawaited(action(c, owner));
+    }
+
+    route = RawDialogRoute<void>(
       barrierDismissible: true,
       barrierLabel: 'peek',
       barrierColor: Colors.black.withValues(alpha: 0.24),
       transitionDuration: const Duration(milliseconds: 160),
       pageBuilder: (_, __, ___) => const SizedBox.shrink(),
       transitionBuilder: (_, anim, __, ___) {
+        if (!_peekOwnerCurrent(owner)) return const SizedBox.shrink();
         final curved =
             CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
         return Opacity(
@@ -1430,18 +1534,9 @@ class _MyChatsScreenState extends State<MyChatsScreen>
                         team: c.team,
                         chatId: c.chatId, // DM: реальный chatId
                         isDm: c.isDm,
-                        pinned: c.pinned,
-                        muted: c.muted,
-                        onTogglePin: () {
-                          _togglePinChat(c);
-                          Navigator.of(context).pop();
-                        },
-                        onToggleMute: () {
-                          _toggleMuteChat(c);
-                          Navigator.of(context).pop();
-                        },
-                        onMarkRead: () async => _markChatRead(c),
-                        onOpenChat: () => _openChat(c),
+                        ownerId: owner.userId,
+                        isCurrent: current,
+                        onOpenChat: () => act(_openChat),
                       ),
                     ),
                   ),
@@ -1454,28 +1549,12 @@ class _MyChatsScreenState extends State<MyChatsScreen>
                       muted: c.muted,
                       hasUnread: c.unread > 0,
                       isDm: c.isDm,
-                      onOpen: () => _openChat(c),
-                      onTogglePin: () {
-                        _togglePinChat(c);
-                        Navigator.of(context).pop();
-                      },
-                      onToggleMute: () {
-                        _toggleMuteChat(c);
-                        Navigator.of(context).pop();
-                      },
-                      onMarkRead: () => _markChatRead(c),
-                      onArchive: c.isDm
-                          ? () {
-                              Navigator.of(context).pop();
-                              unawaited(_archivePersonalChat(c));
-                            }
-                          : null,
-                      onHideForMe: c.isDm
-                          ? () {
-                              Navigator.of(context).pop();
-                              unawaited(_hidePersonalChat(c));
-                            }
-                          : null,
+                      onOpen: () => act(_openChat),
+                      onTogglePin: () => act(_togglePinChat),
+                      onToggleMute: () => act(_toggleMuteChat),
+                      onMarkRead: () => act(_markChatRead),
+                      onArchive: c.isDm ? () => act(_archivePersonalChat) : null,
+                      onHideForMe: c.isDm ? () => act(_hidePersonalChat) : null,
                     ),
                   ),
                 ],
@@ -1485,6 +1564,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
         );
       },
     );
+    unawaited(_pushPeekDialog(route));
   }
 
   // билдер превью по ряду messages / RPC summary
@@ -1579,6 +1659,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       return;
     _summaryRevision++;
     setState(() {
+      _resetSearchForSession();
       _all = [];
       _visible = [];
       _hydrated = false;
@@ -1637,7 +1718,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       }).toList()..sort(_compareChats);
       setState(() {
         _all = list;
-        _visible = List.of(list);
+        _applyFilter();
         _loading = false;
         _hydrated = true;
         _cachedUnavailable = false;
@@ -1740,15 +1821,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
       ..sort(_compareChats);
     void apply() {
       _all = list;
-      final query = _query.toLowerCase();
-      _visible = query.isEmpty
-          ? List<_ChatSummary>.of(list)
-          : list.where((c) {
-              return c.title.toLowerCase().contains(query) ||
-                  (c.subtitle ?? '').toLowerCase().contains(query) ||
-                  (c.lastAuthor ?? '').toLowerCase().contains(query) ||
-                  (c.lastMsgPreview ?? '').toLowerCase().contains(query);
-            }).toList();
+      _applyFilter();
       _hydrated = true;
       _loading = false;
     }
@@ -1836,8 +1909,8 @@ class _MyChatsScreenState extends State<MyChatsScreen>
   }
 
   // ➜ NEW: обновить unread для одного чата по RPC и переложить в список + кэш
-  Future<void> _refreshUnreadFor(String chatId) async {
-    if (_boundaryInvalidated || _cacheOnly) return;
+  Future<void> _refreshUnreadFor(String chatId, bool Function() current) async {
+    if (!current()) return;
     try {
       final res = await Supabase.instance.client
           .rpc('get_unread_in_chat', params: {'p_chat_id': chatId});
@@ -1851,7 +1924,7 @@ class _MyChatsScreenState extends State<MyChatsScreen>
         unread = (m['unread_count'] ?? 0) as int;
       }
 
-      if (!mounted) return;
+      if (!current()) return;
       setState(() {
         final idx = _all.indexWhere((e) => e.chatId == chatId);
         if (idx != -1) {
@@ -1936,7 +2009,7 @@ class _ChatRow extends StatelessWidget {
         : (data.subtitle ?? '');
     final preview = data.verifiedPreview ?? data.lastMsgPreview ?? '';
 
-    final time = data.lastTime != null ? _formatTime(data.lastTime!) : '';
+    final time = localChatSummaryTime(data.lastTime);
 
     return Material(
       color: Colors.transparent,
@@ -2050,18 +2123,6 @@ class _ChatRow extends StatelessWidget {
       ),
     );
   }
-
-  String _formatTime(DateTime dt) {
-    final now = DateTime.now();
-    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
-      final hh = dt.hour.toString().padLeft(2, '0');
-      final mm = dt.minute.toString().padLeft(2, '0');
-      return '$hh:$mm';
-    }
-    final dd = dt.day.toString().padLeft(2, '0');
-    final mo = dt.month.toString().padLeft(2, '0');
-    return '$dd.$mo';
-  }
 }
 
 class _ThinDivider extends StatelessWidget {
@@ -2070,7 +2131,7 @@ class _ThinDivider extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = Theme.of(context).dividerColor.withOpacity(opacity);
+    final c = Theme.of(context).dividerColor.withValues(alpha: opacity);
     return Padding(
       padding: const EdgeInsets.only(left: 72, right: 14), // отступ под аватар
       child: Divider(height: 0, thickness: 0.6, color: c),
@@ -2140,7 +2201,7 @@ class _BubbleAvatar extends StatelessWidget {
               borderRadius: BorderRadius.circular(22),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withOpacity(.06),
+                  color: Colors.black.withValues(alpha: .06),
                   blurRadius: 6,
                   offset: const Offset(0, 2),
                 ),
@@ -2184,19 +2245,17 @@ class _UnreadBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final txt = count > 999 ? '999+' : '$count';
-    final color = muted
-        ? Theme.of(context).colorScheme.outline.withValues(alpha: 0.65)
-        : Theme.of(context).colorScheme.primary;
+    final colors = Theme.of(context).colorScheme;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
       decoration: BoxDecoration(
-        color: color,
+        color: muted ? colors.surfaceContainerHighest : colors.primary,
         borderRadius: BorderRadius.circular(11),
       ),
       child: Text(
         txt,
-        style: const TextStyle(
-          color: Colors.white,
+        style: TextStyle(
+          color: muted ? colors.onSurface : colors.onPrimary,
           fontSize: 11.5,
           fontWeight: FontWeight.w800,
           height: 1.0,
@@ -2222,7 +2281,7 @@ class _SkeletonList extends StatelessWidget {
               width: 52,
               height: 52,
               decoration: BoxDecoration(
-                color: Colors.black.withOpacity(.06),
+                color: Colors.black.withValues(alpha: .06),
                 borderRadius: BorderRadius.circular(26),
               ),
             ),
@@ -2231,52 +2290,13 @@ class _SkeletonList extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(height: 12, color: Colors.black.withOpacity(.05)),
+                  Container(height: 12, color: Colors.black.withValues(alpha: .05)),
                   const SizedBox(height: 6),
-                  Container(height: 12, color: Colors.black.withOpacity(.04)),
+                  Container(height: 12, color: Colors.black.withValues(alpha: .04)),
                   const SizedBox(height: 6),
-                  Container(height: 12, color: Colors.black.withOpacity(.04)),
+                  Container(height: 12, color: Colors.black.withValues(alpha: .04)),
                 ],
               ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Нижняя плашка действий — визуально как меню в чате (иконки + подписи)
-class _ActionTile extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  const _ActionTile(
-      {required this.icon, required this.label, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final onSurfaceVar =
-        (theme.textTheme.bodyMedium?.color ?? Colors.black).withOpacity(.78);
-    return InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: () {
-        HapticFeedback.selectionClick();
-        onTap();
-      },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 20, color: onSurfaceVar),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.labelSmall,
             ),
           ],
         ),
@@ -2595,11 +2615,8 @@ class _ChatPeekSheet extends StatefulWidget {
   final Team team;
   final String? chatId; // DM: реальный chatId
   final bool isDm; // признак ЛС
-  final bool pinned;
-  final bool muted;
-  final VoidCallback onTogglePin;
-  final VoidCallback onToggleMute;
-  final VoidCallback onMarkRead;
+  final String ownerId;
+  final bool Function() isCurrent;
   final VoidCallback onOpenChat;
 
   const _ChatPeekSheet({
@@ -2608,11 +2625,8 @@ class _ChatPeekSheet extends StatefulWidget {
     required this.team,
     this.chatId,
     this.isDm = false,
-    required this.pinned,
-    required this.muted,
-    required this.onTogglePin,
-    required this.onToggleMute,
-    required this.onMarkRead,
+    required this.ownerId,
+    required this.isCurrent,
     required this.onOpenChat,
   });
 
@@ -2621,7 +2635,8 @@ class _ChatPeekSheet extends StatefulWidget {
 }
 
 class _ChatPeekSheetState extends State<_ChatPeekSheet> {
-  final _repo = SupabaseLearningRepository();
+  final _repo = SupabaseLearningRepository(useLegacyTeamCache: false);
+  bool get _current => mounted && widget.isCurrent();
   final _scroll = ScrollController();
   final ChatSearchController _search = ChatSearchController();
   List<Message> _messages = const [];
@@ -2633,6 +2648,7 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
   Future<String?> _resolveChatId() async {
     final id = widget.chatId;
     if (id != null && id.isNotEmpty) return id;
+    if (widget.isDm || widget.team.id.isEmpty) return null;
     try {
       final res = await Supabase.instance.client
           .from('chats')
@@ -2641,7 +2657,7 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
           .eq('type', 'team_main')
           .limit(1)
           .maybeSingle();
-      if (res != null && res is Map) {
+      if (res != null) {
         final chatId = (res['id'] ?? '').toString();
         if (chatId.isNotEmpty) return chatId;
       }
@@ -2649,10 +2665,9 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
     return null;
   }
 
-  Future<void> _hydrateFromSharedCache(String? chatId) async {
-    if (chatId == null || chatId.isEmpty) return;
-    final snap = await ChatMessageCacheStore.read(chatId);
-    if (!snap.found || !mounted) return;
+  Future<void> _hydrateFromSharedCache(String chatId) async {
+    final snap = await ChatMessageCacheStore.read(chatId, userId: widget.ownerId);
+    if (!snap.found || !_current) return;
     final messages = snap.messages;
     setState(() {
       _messages = messages.length > 30
@@ -2666,7 +2681,7 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
   }
 
   void _jumpToBottom() {
-    if (!_scroll.hasClients) return;
+    if (!_current || !_scroll.hasClients) return;
     final pos = _scroll.position;
 
     // Для reverse-списка «низ» = minScrollExtent, иначе — maxScrollExtent
@@ -2687,67 +2702,80 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
 
   Future<void> _load() async {
     try {
+      if (!_current) return;
       final chatId = await _resolveChatId();
+      if (!_current) return;
+      if (chatId == null || chatId.isEmpty) {
+        setState(() => _loading = false);
+        return;
+      }
       await _hydrateFromSharedCache(chatId);
+      if (!_current) return;
 
       List<Message> msgs;
-      if (widget.isDm && (chatId?.isNotEmpty ?? false)) {
-        final result = await DmApi.syncLatest(chatId: chatId!, limit: 30);
+      if (widget.isDm) {
+        final result = await DmApi.syncLatest(chatId: chatId, limit: 30);
+        if (!_current) return;
         msgs = result.ok
             ? result.messages
-            : ChatMessageCacheStore.messagesSync(chatId);
+            : ChatMessageCacheStore.messagesSync(chatId, userId: widget.ownerId);
       } else {
-        msgs = await _repo.loadChat(widget.team.id);
-        msgs.sort((a, b) => a.at.compareTo(b.at));
-        if (chatId != null && chatId.isNotEmpty) {
-          await ChatMessageCacheStore.applyLatestServerPage(
-            chatId: chatId,
-            serverPage: msgs,
-            pageLimit: 30,
-          );
-        }
+        // The legacy team loader also persists an ownerless team snapshot.
+        final page = await _repo.loadConfirmedChatPage(chatId);
+        if (!_current) return;
+        msgs = page.messages;
+        await ChatMessageCacheStore.applyLatestServerPage(
+          chatId: chatId,
+          userId: widget.ownerId,
+          serverPage: msgs,
+          pageLimit: 100,
+          hasMoreBefore: page.hasMore,
+        );
+        if (!_current) return;
       }
 
-      msgs.sort((a, b) => a.at.compareTo(b.at));
+      msgs = List<Message>.of(msgs)
+        ..sort((a, b) {
+          final byTime = a.at.compareTo(b.at);
+          return byTime != 0 ? byTime : a.id.compareTo(b.id);
+        });
       final last = msgs.length > 30 ? msgs.sublist(msgs.length - 30) : msgs;
 
       DateTime? boundary;
       bool showBadge = false;
 
-      if (chatId != null && chatId.isNotEmpty) {
-        try {
-          final unreadRes = await Supabase.instance.client
-              .rpc('get_unread_in_chat', params: {'p_chat_id': chatId});
+      try {
+        final unreadRes = await Supabase.instance.client
+            .rpc('get_unread_in_chat', params: {'p_chat_id': chatId});
 
-          int unreadCount = 0;
-          String? firstUnreadId;
+        int unreadCount = 0;
+        String? firstUnreadId;
 
-          if (unreadRes is List && unreadRes.isNotEmpty) {
-            final m = Map<String, dynamic>.from(unreadRes.first as Map);
-            unreadCount = (m['unread_count'] ?? 0) as int;
-            firstUnreadId = (m['first_unread_id'] ?? '')?.toString();
-          } else if (unreadRes is Map) {
-            final m = Map<String, dynamic>.from(unreadRes);
-            unreadCount = (m['unread_count'] ?? 0) as int;
-            firstUnreadId = (m['first_unread_id'] ?? '')?.toString();
+        if (unreadRes is List && unreadRes.isNotEmpty) {
+          final m = Map<String, dynamic>.from(unreadRes.first as Map);
+          unreadCount = (m['unread_count'] ?? 0) as int;
+          firstUnreadId = (m['first_unread_id'] ?? '')?.toString();
+        } else if (unreadRes is Map) {
+          final m = Map<String, dynamic>.from(unreadRes);
+          unreadCount = (m['unread_count'] ?? 0) as int;
+          firstUnreadId = (m['first_unread_id'] ?? '')?.toString();
+        }
+
+        showBadge = unreadCount > 0;
+
+        if (showBadge &&
+            (firstUnreadId != null && firstUnreadId.isNotEmpty)) {
+          final idx = last.indexWhere((m) => m.id == firstUnreadId);
+          if (idx != -1) {
+            boundary = last[idx]
+                .at
+                .toUtc()
+                .subtract(const Duration(microseconds: 1));
           }
+        }
+      } catch (_) {}
 
-          showBadge = unreadCount > 0;
-
-          if (showBadge &&
-              (firstUnreadId != null && firstUnreadId.isNotEmpty)) {
-            final idx = last.indexWhere((m) => m.id == firstUnreadId);
-            if (idx != -1) {
-              boundary = last[idx]
-                  .at
-                  .toUtc()
-                  .subtract(const Duration(microseconds: 1));
-            }
-          }
-        } catch (_) {}
-      }
-
-      if (!mounted) return;
+      if (!_current) return;
       setState(() {
         _messages = last;
         _loading = false;
@@ -2759,7 +2787,7 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
         Future.delayed(const Duration(milliseconds: 1), _jumpToBottom);
       });
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (_current) setState(() => _loading = false);
     }
   }
 
@@ -2772,7 +2800,7 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
       child: Material(
         color: theme.colorScheme.surface,
         elevation: 14,
-        shadowColor: Colors.black.withOpacity(.3),
+        shadowColor: Colors.black.withValues(alpha: .3),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: () {
@@ -2802,8 +2830,7 @@ class _ChatPeekSheetState extends State<_ChatPeekSheet> {
                           messageKeys: <String, GlobalKey>{},
                           boundaryKeys: <String, GlobalKey>{},
                           search: _search,
-                          currentUserId:
-                              Supabase.instance.client.auth.currentUser?.id,
+                          currentUserId: widget.ownerId,
                           entrySeenAt: _entrySeenAt,
                           showEntryNewBadge: _showEntryNewBadge,
                           onReply: (_) {},

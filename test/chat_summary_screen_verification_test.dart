@@ -6,13 +6,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:student_ui/student_ui.dart' show ProductLoadingIndicator;
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/core/session_capabilities.dart';
 import 'package:student_platform/src/core/session_capabilities_host.dart';
+import 'package:student_platform/src/ui/chats/core/chat_message_cache_store.dart';
 import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
 import 'package:student_platform/src/ui/learning/models/message.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/messages/chat_message_list.dart';
 import 'package:student_platform/src/ui/chats/data/chat_summaries_cache.dart';
 import 'package:student_platform/src/ui/chats/data/chat_warm_coordinator.dart';
 import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
@@ -42,14 +45,46 @@ void main() {
   late Completer<void> cardRequested;
   var groupMode = false;
   Completer<http.Response>? summaryGate;
+  Completer<void>? peekPage;
+  var pageRequests = 0;
+  var unreadRequests = 0;
+  final settingsWrites = <String>[];
   setUpAll(() async {
+    await initializeDateFormatting('ru');
     SharedPreferences.setMockInitialValues({});
+    // Initialize the shared write queue outside any one widget's fake clock.
+    // The warm-up below uses real async work in the same test process.
+    await ChatMessageCacheStore.clearAllPersistent();
     await Supabase.initialize(
         url: 'https://test.invalid',
         publishableKey: 'test',
         authOptions: const FlutterAuthClientOptions(
             autoRefreshToken: false, detectSessionInUri: false),
         httpClient: MockClient((request) async {
+          if (peekPage != null) {
+            final path = request.url.path;
+            if (path.endsWith('/chats')) {
+              return http.Response(jsonEncode([{'id': chat}]), 200,
+                  request: request, headers: {'content-type': 'application/json'});
+            }
+            if (path.endsWith('/get_chat_messages_page')) {
+              pageRequests++;
+              await peekPage!.future;
+              return http.Response(jsonEncode([{
+                'id': message, 'chat_id': chat, 'author_id': 'owner',
+                'text': 'Личная история A', 'type': 'text',
+                'at': '2026-07-28T12:00:00Z', 'has_more': false,
+                'attachments': [],
+              }]), 200, request: request,
+                  headers: {'content-type': 'application/json; charset=utf-8'});
+            }
+            if (path.endsWith('/get_unread_in_chat')) unreadRequests++;
+            if (path.endsWith('/chat_user_settings') && request.method == 'PATCH') {
+              settingsWrites.add(request.url.queryParameters['user_id'] ?? '');
+              return http.Response(jsonEncode([{'chat_id': chat}]), 200,
+                  request: request, headers: {'content-type': 'application/json'});
+            }
+          }
           if (request.url.path.endsWith('get_my_chat_summaries')) {
             final gate = summaryGate;
             if (gate != null) {
@@ -99,8 +134,118 @@ void main() {
     cardRequested = Completer<void>();
     groupMode = false;
     summaryGate = null;
+    peekPage = null;
+    pageRequests = unreadRequests = 0;
+    settingsWrites.clear();
   });
   tearDownAll(() => Supabase.instance.dispose());
+
+  Future<StreamController<AuthState>> openPeek(WidgetTester tester) async {
+    final events = StreamController<AuthState>.broadcast(sync: true);
+    final client = Supabase.instance.client;
+    final scope = AuthSessionScope(
+      currentSession: () => client.auth.currentSession, authEvents: events.stream);
+    events.add(AuthState(AuthChangeEvent.initialSession, client.auth.currentSession));
+    await ChatMessageCacheStore.clearAllMemory();
+    ChatMessageCacheStore.debugSetPrefs(await SharedPreferences.getInstance());
+    peekPage = Completer<void>();
+    addTearDown(() async {
+      if (!peekPage!.isCompleted) peekPage!.complete();
+      await events.close();
+      await signIn(client, 'owner');
+      ChatMessageCacheStore.debugSetPrefs(null);
+      await ChatMessageCacheStore.clearAllMemory();
+    });
+    summaryGate = Completer<http.Response>()..complete(http.Response(jsonEncode([{
+      'chat_type': 'team_main', 'team_kind': 'subject', 'chat_id': chat,
+      'team_id': entity, 'team_name': 'Группа A', 'settings_exists': true,
+    }]), 200, headers: {'content-type': 'application/json; charset=utf-8'}));
+    await tester.pumpWidget(MaterialApp(home: AuthSessionScopeHost(
+        createScope: () => scope,
+        child: const MyChatsScreen(enableRealtime: false))));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.text('Группа A'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 240));
+    expect(find.text('Открыть чат'), findsOneWidget);
+    expect(pageRequests, 1);
+    return events;
+  }
+
+  Future<void> finishPeekPage(WidgetTester tester) async {
+    peekPage!.complete();
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('peek ignores late team messages after account switch', (tester) async {
+    final events = await openPeek(tester);
+    final client = Supabase.instance.client;
+    summaryGate = Completer<http.Response>()..complete(http.Response('[]', 200,
+        headers: {'content-type': 'application/json'}));
+    await tester.runAsync(() => signIn(client, 'other'));
+    events.add(AuthState(AuthChangeEvent.signedIn, client.auth.currentSession));
+    await tester.pump();
+    final menuStillVisible = find.text('Закрепить').evaluate().isNotEmpty;
+    await finishPeekPage(tester);
+    final prefs = await SharedPreferences.getInstance();
+    expect(ChatMessageCacheStore.messagesSync(chat, userId: 'other'), isEmpty);
+    expect(prefs.containsKey('learning_chat_$entity'), isFalse);
+    expect(unreadRequests, 0);
+    expect(menuStillVisible, isFalse);
+    expect(find.byType(ChatMessageList), findsNothing);
+    expect(find.text('Пока нет чатов'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('peek closes only its route on same-account reentry', (tester) async {
+    final events = await openPeek(tester);
+    await finishPeekPage(tester);
+    expect(tester.widget<ChatMessageList>(find.byType(ChatMessageList))
+        .messages.single.text, 'Личная история A');
+    final context = tester.element(find.byType(MyChatsScreen));
+    unawaited(showDialog<void>(context: context,
+        builder: (_) => const AlertDialog(title: Text('Другой диалог'))));
+    await tester.pumpAndSettle();
+    events.add(const AuthState(AuthChangeEvent.signedOut, null));
+    events.add(AuthState(AuthChangeEvent.signedIn,
+        Supabase.instance.client.auth.currentSession));
+    await tester.pump();
+    expect(find.text('Другой диалог'), findsOneWidget);
+    expect(find.text('Открыть чат', skipOffstage: false), findsNothing);
+    Navigator.of(context).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('Группа A').hitTestable(), findsOneWidget);
+    expect(find.byType(ChatMessageList), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('peek rejects a stale tap before the sign-in event arrives', (tester) async {
+    final events = await openPeek(tester);
+    final client = Supabase.instance.client;
+    await tester.runAsync(() => signIn(client, 'other'));
+    await tester.tap(find.text('Закрепить'));
+    await tester.pump();
+    events.add(AuthState(AuthChangeEvent.signedIn, client.auth.currentSession));
+    await finishPeekPage(tester);
+    expect(settingsWrites, isEmpty);
+    expect(find.text('Открыть чат'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('peek can pin a chat while the same owner remains active', (tester) async {
+    await openPeek(tester);
+    await finishPeekPage(tester);
+    expect(ChatMessageCacheStore.messagesSync(chat, userId: 'owner').single.text,
+        'Личная история A');
+    await tester.tap(find.text('Закрепить'));
+    await tester.pumpAndSettle();
+    expect(settingsWrites, ['eq.owner']);
+    expect(find.text('Группа A').hitTestable(), findsOneWidget);
+    expect(find.text('Открыть чат'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('same route removes old owner list on account switch', (tester) async {
     final events = StreamController<AuthState>.broadcast(sync: true);
@@ -119,10 +264,12 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: AuthSessionScopeHost(
       createScope: () => scope, child: MyChatsScreen(onRealtimeSubscribe: subscribed.add))));
     expect(find.text('Owner A'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'private query');
     await tester.runAsync(() => signIn(client, 'other'));
     events.add(AuthState(AuthChangeEvent.signedIn, client.auth.currentSession));
     await tester.pump();
     expect(find.text('Owner A'), findsNothing);
+    expect(find.text('private query'), findsNothing);
     summaryGate!.complete(http.Response(jsonEncode([{
       'chat_type': 'team_main', 'team_kind': 'subject', 'team_id': 'b-team',
       'team_name': 'Owner B', 'title': 'Owner B', 'settings_exists': true,
@@ -252,6 +399,9 @@ void main() {
     }
     expect(cardRequested.isCompleted, isTrue);
     expect(find.text('Карточка тем'), findsNothing);
+    await tester.enterText(find.byType(TextField), 'карточка тем');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Тестовый чат'), findsNothing);
     cardResponse.complete(http.Response(jsonEncode([{
       'kind': 'topic_selection', 'entity_id': entity,
       'card_message_id': message, 'available': true, 'status': 'open',

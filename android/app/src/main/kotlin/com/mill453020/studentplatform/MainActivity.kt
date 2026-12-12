@@ -367,6 +367,10 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(null)
                 }
+                "bindNotificationOwner" -> {
+                    StudentReadNotificationSync.bindOwner(this, call.arguments as String?)
+                    result.success(null)
+                }
                 "clearNotifications" -> {
                     (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancelAll()
                     result.success(null)
