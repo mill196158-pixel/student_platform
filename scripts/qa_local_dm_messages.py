@@ -1,7 +1,7 @@
 """Test the ordinary DM composer on two unused local E2E accounts.
 
-First prepare the minimal local database with local_e2e_schema.py --chat-journeys.
 Run: python scripts/qa_local_dm_messages.py FIRST.json SECOND.json
+The minimal local fixture borrows chat RPCs for the duration of the test.
 Use --prepared when the DM functions, pair table and Realtime are already installed.
 """
 import argparse
@@ -32,6 +32,62 @@ def qa_accounts(paths):
     if value(f"select count(*) from public.users where id in ({ids}) and starts_with(login,'e2e_');") != "2":
         raise ValueError("Use two disposable local profiles")
     return users
+
+
+@contextmanager
+def chat_journey_rpcs():
+    """Lease the checked-in chat functions only on the minimal local fixture."""
+    summary = "public.get_my_chat_summaries()"
+    additional = [
+        "public.get_unread_in_chat(uuid)",
+        "public.mark_chat_read(uuid,uuid)",
+        "public.send_chat_message(uuid,text,text,uuid,text,uuid,uuid)",
+    ]
+    if value("select to_regprocedure('public.get_unread_in_chat(uuid)') is not null;") == "t":
+        yield
+        return
+    # Preserve the placeholder's identity, owner, ACL and exact function body.
+    saved = "e2e_summary_" + uuid4().hex
+    signatures = [summary, *additional, f"public.{saved}()"]
+    targets = ",".join(f"to_regprocedure('{name}')" for name in signatures)
+    signature = f"""select md5(string_agg(p::text, ',' order by p.oid))
+                    from pg_proc p where p.oid in ({targets})"""
+    projection = (ROOT / "supabase/migrations/20260717155000_get_my_chat_summaries_rpc.sql").read_text("utf-8")
+    baseline = (ROOT / "supabase/local/chat_journey_rpcs.sql").read_text("utf-8")
+    already_present = " or ".join(f"to_regprocedure('{name}') is not null" for name in additional)
+    expected = value(f"""
+      begin;
+      do $$ begin
+        if {already_present}
+          or to_regclass('public.chat_members_user_chat_idx') is null
+          or to_regclass('public.chat_reads_user_chat_idx') is null
+          or not exists(select 1 from pg_proc where oid=to_regprocedure('{summary}')
+            and pg_get_function_result(oid)='TABLE(chat_id uuid)'
+            and btrim(prosrc,E' \\r\\n\\t')='select null::uuid where false;')
+        then raise exception 'Expected the minimal local chat fixture'; end if;
+      end $$;
+      alter function {summary} rename to {saved};
+    """ + projection + baseline + f"""
+      {signature};
+      notify pgrst,'reload schema';
+      commit;
+    """)
+    try:
+        yield
+    finally:
+        drops = "\n".join(f"drop function {name};" for name in [summary, *additional])
+        sql(f"""
+          begin;
+          do $$ begin
+            if ({signature}) is distinct from '{expected}'
+            then raise exception 'Chat RPC fixture changed; preserving the current schema'; end if;
+          end $$;
+          {drops}
+          alter function public.{saved}() rename to get_my_chat_summaries;
+          notify pgrst,'reload schema';
+          commit;
+        """)
+        print("PASS original local chat summary restored and temporary RPCs removed", flush=True)
 
 
 @contextmanager
@@ -140,7 +196,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     paths = [p.resolve(strict=True) for p in args.accounts]
     users = qa_accounts(paths)
-    with nullcontext() if args.prepared else dm_schema(users):
+    with (nullcontext() if args.prepared else chat_journey_rpcs()), (
+        nullcontext() if args.prepared else dm_schema(users)
+    ):
         for hold_page in (False, True):
             print("Testing Realtime join with initial history " +
                   ("in flight" if hold_page else "already displayed"), flush=True)

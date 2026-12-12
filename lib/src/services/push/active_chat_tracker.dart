@@ -1,16 +1,23 @@
-/// Tracks the currently opened chat so foreground pushes for that chat
-/// can be suppressed (Realtime already updates the open conversation).
+typedef _ChatRoute = ({
+  String chatId,
+  String? teamId,
+  bool Function() isCurrentRoute,
+});
+
+/// Chat tabs can stay mounted behind Files, a profile or another chat.
+/// Suppress foreground pushes only for the conversation currently visible.
 class ActiveChatTracker {
   ActiveChatTracker._();
   static final ActiveChatTracker instance = ActiveChatTracker._();
 
-  String? _chatId;
-  String? _teamId;
-  bool Function()? _isCurrentRoute;
+  final _routes = <Object, _ChatRoute>{};
   int _messageListDepth = 0;
 
-  String? get chatId => _chatId;
-  bool get isViewingMessages => _chatId != null || _messageListDepth > 0;
+  _ChatRoute? get _visible =>
+      _routes.values.where((route) => route.isCurrentRoute()).lastOrNull;
+
+  String? get chatId => _visible?.chatId;
+  bool get isViewingMessages => _routes.isNotEmpty || _messageListDepth > 0;
 
   void enterMessageList() {
     _messageListDepth += 1;
@@ -20,33 +27,31 @@ class ActiveChatTracker {
     if (_messageListDepth > 0) _messageListDepth -= 1;
   }
 
-  void enter(String? chatId, {String? teamId, bool Function()? isCurrentRoute}) {
-    _teamId = teamId;
-    _isCurrentRoute = isCurrentRoute;
-    final id = chatId?.trim();
-    _chatId = (id == null || id.isEmpty) ? null : id;
+  /// Each screen owns its registration, even when two routes open the same ID.
+  void Function() enter(
+    String chatId, {
+    String? teamId,
+    required bool Function() isCurrentRoute,
+  }) {
+    final id = chatId.trim();
+    if (id.isEmpty) return () {};
+    final token = Object();
+    _routes[token] = (chatId: id, teamId: teamId, isCurrentRoute: isCurrentRoute);
+    return () => _routes.remove(token);
   }
 
-  void leave(String? chatId) {
-    final id = chatId?.trim();
-    if (id == null || id.isEmpty) return;
-    if (_chatId == id) {
-      _chatId = null;
-      _teamId = null;
-      _isCurrentRoute = null;
-    }
+  bool isCurrentTeamChat(String? teamId, String? chatId) {
+    final route = _visible;
+    return route != null &&
+        route.teamId != null &&
+        (teamId == null || teamId == route.teamId) &&
+        (chatId == null || chatId == route.chatId) &&
+        (teamId != null || chatId != null);
   }
-
-  bool isCurrentTeamChat(String? teamId, String? chatId) =>
-      _teamId != null &&
-      (teamId == null || teamId == _teamId) &&
-      (chatId == null || chatId == _chatId) &&
-      (teamId != null || chatId != null) &&
-      (_isCurrentRoute?.call() ?? false);
 
   bool isActive(String? chatId) {
     final id = chatId?.trim();
     if (id == null || id.isEmpty) return false;
-    return _chatId == id;
+    return _visible?.chatId == id;
   }
 }

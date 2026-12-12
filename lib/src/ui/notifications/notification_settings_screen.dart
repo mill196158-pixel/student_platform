@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:student_ui/student_ui.dart';
 import 'package:student_platform/src/core/app_connection_status.dart';
+import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/core/session_capabilities_host.dart';
 import 'package:student_platform/src/ui/profile/profile_write_access.dart';
@@ -11,57 +14,111 @@ import 'package:student_platform/src/services/push/notification_preferences_api.
 import 'package:student_platform/src/services/push/push_notification_service.dart';
 import 'package:student_platform/src/ui/common/friendly_empty_state.dart';
 
-class NotificationSettingsScreen extends StatefulWidget {
-  const NotificationSettingsScreen({super.key});
+class NotificationSettingsScreen extends StatelessWidget {
+  const NotificationSettingsScreen({super.key, this.readAuthorizationStatus});
+
+  @visibleForTesting
+  final Future<AuthorizationStatus> Function()? readAuthorizationStatus;
 
   @override
-  State<NotificationSettingsScreen> createState() =>
-      _NotificationSettingsScreenState();
+  Widget build(BuildContext context) {
+    final scope = AuthSessionScopeHost.maybeOf(context);
+    final owner = scope?.capture()?.userId;
+    // A retained settings route must discard the previous student's controls
+    // synchronously on logout, even if their request is still in flight.
+    return _SessionSettings(
+      key: ValueKey((scope, scope?.generation, owner)),
+      scope: scope,
+      generation: scope?.generation,
+      owner: owner,
+      readAuthorizationStatus: readAuthorizationStatus ??
+          PushNotificationService.instance.currentAuthorizationStatus,
+    );
+  }
 }
 
-class _NotificationSettingsScreenState
-    extends State<NotificationSettingsScreen> {
+class _SessionSettings extends StatefulWidget {
+  const _SessionSettings({
+    super.key,
+    required this.scope,
+    required this.generation,
+    required this.owner,
+    required this.readAuthorizationStatus,
+  });
+
+  final AuthSessionScope? scope;
+  final int? generation;
+  final String? owner;
+  final Future<AuthorizationStatus> Function() readAuthorizationStatus;
+
+  @override
+  State<_SessionSettings> createState() => _SessionSettingsState();
+}
+
+class _SessionSettingsState extends State<_SessionSettings> {
   final _api = NotificationPreferencesApi();
+  late final AppLifecycleListener _lifecycle;
+  int _permissionRevision = 0;
   late NotificationPreferences _prefs;
   AuthorizationStatus? _osStatus;
   bool _loading = true;
   bool _loadFailed = false;
   bool _saving = false;
 
+  bool get _current {
+    if (!mounted) return false;
+    final scope = widget.scope;
+    return scope == null ||
+        (widget.owner != null &&
+            scope.generation == widget.generation &&
+            scope.capture()?.userId == widget.owner);
+  }
+
   @override
   void initState() {
     super.initState();
-    _load();
+    _lifecycle = AppLifecycleListener(onResume: _refreshPermission);
+    unawaited(_refreshPermission());
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refreshPermission() async {
+    final revision = ++_permissionRevision;
+    try {
+      final status = await widget.readAuthorizationStatus();
+      if (!_current || revision != _permissionRevision) return;
+      if (_osStatus != status) setState(() => _osStatus = status);
+    } catch (_) {
+      // An unavailable OS permission query does not invalidate saved settings.
+    }
   }
 
   Future<void> _load() async {
+    if (!_current) return;
     setState(() {
       _loading = true;
       _loadFailed = false;
     });
     try {
       final prefs = await _api.getMine();
-      if (!mounted) return;
-      setState(() => _prefs = prefs);
+      if (!_current) return;
+      setState(() {
+        _prefs = prefs;
+        _loading = false;
+      });
     } catch (_) {
-      if (!mounted) return;
+      if (!_current) return;
       setState(() {
         _loading = false;
         _loadFailed = true;
       });
-      return;
     }
-    AuthorizationStatus? os;
-    try {
-      os = await PushNotificationService.instance.currentAuthorizationStatus();
-    } catch (_) {
-      // The device permission is independent of the student's saved settings.
-    }
-    if (!mounted) return;
-    setState(() {
-      _osStatus = os;
-      _loading = false;
-    });
   }
 
   bool get _osEnabled =>
@@ -69,23 +126,19 @@ class _NotificationSettingsScreenState
       _osStatus == AuthorizationStatus.provisional;
 
   Future<void> _patch(Map<String, dynamic> patch) async {
-    if (_saving || !hasProfileWriteAccess(context)) return;
-    final scope = AuthSessionScopeHost.maybeRead(context);
-    final owner = scope?.capture();
-    bool current() => mounted && hasProfileWriteAccess(context) &&
-        (scope == null || (owner != null && scope.isCurrent(owner)));
+    if (!_current || _saving || !hasProfileWriteAccess(context)) return;
     setState(() => _saving = true);
     try {
       final next = await _api.updateMine(patch);
-      if (!current()) return;
+      if (!_current) return;
       setState(() => _prefs = next);
     } catch (e) {
-      if (!current()) return;
+      if (!_current) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Не удалось сохранить настройки')),
       );
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (_current) setState(() => _saving = false);
     }
   }
 
@@ -93,7 +146,6 @@ class _NotificationSettingsScreenState
   Widget build(BuildContext context) {
     final connection = AppConnectionStatusHost.maybeOf(context);
     SessionCapabilitiesHost.maybeOf(context);
-    AuthSessionScopeHost.maybeOf(context);
     return connection == null ? _buildSettings(context) : ListenableBuilder(
       listenable: connection,
       builder: (context, _) => _buildSettings(context),
@@ -101,7 +153,7 @@ class _NotificationSettingsScreenState
   }
 
   Widget _buildSettings(BuildContext context) {
-    final canWrite = hasProfileWriteAccess(context);
+    final canWrite = _current && hasProfileWriteAccess(context);
     final colors = Theme.of(context).colorScheme;
     final background = Theme.of(context).scaffoldBackgroundColor;
     return Scaffold(

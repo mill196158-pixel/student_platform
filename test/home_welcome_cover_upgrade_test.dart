@@ -26,6 +26,7 @@ import 'package:student_platform/src/ui/home/home_content_coordinator.dart';
 import 'package:student_platform/src/ui/home/home_dashboard_service.dart';
 import 'package:student_platform/src/ui/home/home_screen.dart';
 import 'package:student_platform/src/ui/home/home_snapshot_cache.dart';
+import 'package:student_platform/src/ui/home/models/home_dashboard_data.dart';
 import 'package:student_platform/src/ui/home/news_image_disk_cache.dart';
 import 'package:student_platform/src/ui/home/news_sqlite_image_store.dart';
 import 'package:student_platform/src/ui/home/public_news_image_cache.dart';
@@ -74,6 +75,24 @@ const _otherArticle = <String, dynamic>{
   'published_at': '2026-07-21T11:15:00Z',
   'created_at': '2026-07-21T11:10:00Z',
 };
+
+class _TimedOutDashboard extends HomeDashboardService {
+  _TimedOutDashboard({
+    required super.client,
+    required super.sessionScope,
+    required super.projectSnapshotCache,
+    required super.publicImageCache,
+    required super.httpClient,
+  });
+
+  final checked = <HomeNewsItem>[];
+
+  @override
+  Future<List<HomeNewsItem>> validateNewsImages(List<HomeNewsItem> items) async {
+    checked.addAll(items);
+    throw TimeoutException('Offline image verification timed out');
+  }
+}
 
 String _session() {
   String part(Map<String, Object> value) =>
@@ -214,10 +233,12 @@ void main() {
     ('older-metadata', false, false, true, false, false),
     ('without-photo-copies', false, false, false, true, false),
     ('offline-without-photo-copies', true, false, false, true, false),
+    ('offline-verified-timeout', true, false, false, true, false),
     ('clean-install-with-fresh-metadata', false, false, false, true, true),
   ]) {
     testWidgets('July welcome first frames after upgrade, $mode',
         (tester) async {
+      final verificationTimeout = mode == 'offline-verified-timeout';
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 844);
       tester.view.padding = const FakeViewPadding(top: 47, bottom: 34);
@@ -355,7 +376,12 @@ void main() {
           'promo-cover': await _promoBytes()
         });
         for (final (section, snapshot) in [
-          if (!withoutCopies) ('news', savedNews),
+          if (verificationTimeout)
+            // The account still has a verified article, but neither cache
+            // has a copy of its cover. Only the shipped JPEG is available.
+            ('news', const HomeContentSnapshot([_article], {}))
+          else if (!withoutCopies)
+            ('news', savedNews),
           ('promo', savedPromo)
         ]) {
           final ticket = await store.begin(section,
@@ -392,14 +418,22 @@ void main() {
             evicted ? NewsImageReadState.unknown : NewsImageReadState.miss);
         coordinator = HomeContentCoordinator(
             store: store, scope: scope, httpClient: mock);
-        createDashboard = () => HomeDashboardService(
-            client: client,
-            sessionScope: scope,
-            projectSnapshotCache: homeCache,
-            publicImageCache: publicImages,
-            readVerifiedNews:
-                offline ? null : () => coordinator.readOnline('news', barrier),
-            httpClient: mock);
+        createDashboard = () => verificationTimeout
+            ? _TimedOutDashboard(
+                client: client,
+                sessionScope: scope,
+                projectSnapshotCache: homeCache,
+                publicImageCache: publicImages,
+                httpClient: mock)
+            : HomeDashboardService(
+                client: client,
+                sessionScope: scope,
+                projectSnapshotCache: homeCache,
+                publicImageCache: publicImages,
+                readVerifiedNews: offline
+                    ? null
+                    : () => coordinator.readOnline('news', barrier),
+                httpClient: mock);
         dashboard = createDashboard();
       });
 
@@ -478,7 +512,12 @@ void main() {
         final summary = find.text('Сводка дня');
         expect(tester.widget<RawImage>(promoRaster).image, isNotNull);
         await _capture(tester, boundary, '$mode-first-home');
-        if (offline && withoutCopies) {
+        if (verificationTimeout) {
+          final checked = (dashboard as _TimedOutDashboard).checked.single;
+          expect(checked.id, _article['id']);
+          expect(checked.imageCacheKey?.id,
+              mapPublishedNews(_article).imageCacheKey!.id);
+        } else if (offline && withoutCopies) {
           expect(card, findsNothing,
               reason: 'Bundled artwork must not invent an authorized offline article');
           expect(paths, isEmpty);
@@ -489,12 +528,25 @@ void main() {
         expect(card.hitTestable(), findsOneWidget);
         final homePhoto =
             await _photoOnRaster(tester, boundary, _decodedPhoto(tester, card));
+        if (verificationTimeout) {
+          expect(homePhoto, isTrue,
+              reason: 'The first offline Home frame must paint the bundled '
+                  'July JPEG even if optional image verification times out');
+        }
 
         active.value = false;
         await tester.pump();
         expect(find.text('Другая вкладка'), findsOneWidget);
+        if (mode == 'offline' || mode == 'without-photo-copies') {
+          // Same synchronous signal as clearing temporary copies in Settings.
+          // Keep the test isolated from the device's real cache directory.
+          final change = PublicNewsImageCache.shared.invalidations;
+          (change as ValueNotifier<int>).value++;
+          await tester.pump();
+        }
         active.value = true;
         await tester.pump();
+        expect(card.hitTestable(), findsOneWidget);
         final returnedPhoto =
             await _photoOnRaster(tester, boundary, _decodedPhoto(tester, card));
         expect(tester.widget<RawImage>(promoRaster).image, isNotNull);
@@ -529,7 +581,7 @@ void main() {
             'return=$returnedPhoto story=$storyPhoto');
         expect([homePhoto, returnedPhoto, storyPhoto], [true, true, true],
             reason: 'Original July JPEG decoded on all three first frames');
-        if (withoutCopies) {
+        if (withoutCopies && !offline) {
           expect(mediaGate.isCompleted, isFalse);
           await closeStory();
           await tester.tap(sibling);

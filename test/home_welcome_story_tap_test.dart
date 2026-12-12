@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,9 +12,11 @@ import 'package:student_platform/src/ui/home/models/home_dashboard_data.dart';
 import 'package:student_ui/student_ui.dart';
 
 class _Dashboard implements HomeDashboardService {
-  _Dashboard(this.news);
+  _Dashboard(this.news, {this.sibling});
 
   final HomeNewsItem news;
+  final HomeNewsItem? sibling;
+  final unavailableImages = <String>[];
   final reread = Completer<List<HomeNewsItem>>();
 
   @override
@@ -29,12 +32,18 @@ class _Dashboard implements HomeDashboardService {
         scheduleDate: DateTime.now(),
         todayLessons: const [],
         assignments: const [],
-        news: [news],
+        news: [news, if (sibling != null) sibling!],
       );
 
   @override
   Future<List<HomeNewsItem>> validateNewsImages(List<HomeNewsItem> items) =>
       reread.future;
+
+  @override
+  Future<Uint8List?> resolveNewsImageBytes(HomeNewsItem item) async {
+    unavailableImages.add(item.id);
+    return null;
+  }
 
   @override
   Future<void> markNewsSeen(String id, {bool closed = false}) async {}
@@ -64,6 +73,59 @@ class _Notifications implements AppNotificationsApi {
 }
 
 void main() {
+  testWidgets('a revised welcome article stays readable when its new cover fails',
+      (tester) async {
+    final welcome = HomeNewsItem(
+      id: '9658bbcf-7fc8-48cc-ae1f-21b1a0ad1523',
+      title: 'Новая редакция',
+      subtitle: 'Новости',
+      body: 'Новый текст доступен даже без фотографии',
+      icon: Icons.article,
+      gradientColors: const [Colors.blue, Colors.purple],
+      type: HomeNewsType.update,
+      createdAt: DateTime.utc(2026, 7, 22),
+      updatedAt: DateTime.utc(2026, 12, 11),
+      variant: StudentHomeNewsVariant.imageOverlay,
+      imagePath: 'news/fixture/new-cover.jpg',
+    );
+    final sibling = HomeNewsItem(
+      id: 'second-article',
+      title: 'Соседняя новость',
+      subtitle: '',
+      body: 'Другой текст',
+      icon: Icons.article,
+      gradientColors: const [Colors.blue, Colors.purple],
+      type: HomeNewsType.update,
+      createdAt: DateTime.utc(2026, 7, 21),
+    );
+    final dashboard = _Dashboard(welcome, sibling: sibling)
+      ..reread.complete([]);
+    await tester.pumpWidget(MaterialApp(
+      home: HomeScreen(
+        dashboardService: dashboard,
+        promoService: _Promos(),
+        notificationsApi: _Notifications(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final card = find.widgetWithText(StudentHomeNewsCard, welcome.title);
+    expect(card.hitTestable(), findsOneWidget);
+    expect(tester.widget<StudentHomeNewsCard>(card).item.imageProvider, isNull);
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(find.text(welcome.body), findsOneWidget);
+    expect(dashboard.unavailableImages, contains(welcome.id));
+    await tester.tap(find.byTooltip('Закрыть'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(StudentHomeNewsCard, sibling.title));
+    await tester.pumpAndSettle();
+    expect(find.text(sibling.body), findsOneWidget);
+    await tester.fling(find.byType(PageView), const Offset(600, 0), 1500);
+    await tester.pumpAndSettle();
+    expect(find.text(welcome.body), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
       'one tap opens the already decoded welcome cover during a stalled reread',
       (tester) async {

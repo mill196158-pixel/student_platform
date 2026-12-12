@@ -1165,13 +1165,23 @@ class TeamCubit extends Cubit<TeamState> {
 
   Future<List<Message>> loadOlderMessages({int limit = 50}) async {
     if (state.chat.isEmpty) return [];
+    final owner = _cacheOwner, ticket = owner?.capture();
+    // ChatTab interprets a short page as the end of history. A session
+    // change cancels this request and must leave pagination retryable.
+    if (_authScope != null && ticket == null) {
+      throw StateError('session_changed');
+    }
     final oldest = state.chat.reduce((a, b) {
       final byDate = a.at.compareTo(b.at);
       return byDate < 0 || (byDate == 0 && a.id.compareTo(b.id) < 0) ? a : b;
     });
     final older =
         await repo.loadOlderMessages(state.team.id, oldest, limit: limit);
-    if (isClosed || older.isEmpty) return [];
+    if (_closing || isClosed) return [];
+    if (ticket != null && !owner!.isCurrent(ticket)) {
+      throw StateError('session_changed');
+    }
+    if (older.isEmpty) return [];
 
     final existingIds = state.chat.map((m) => m.id).toSet();
     final uniqueOlder = older.where((m) => existingIds.add(m.id)).toList();
@@ -1180,6 +1190,50 @@ class TeamCubit extends Cubit<TeamState> {
     final merged = _mergeCachedChat([...uniqueOlder, ...state.chat]);
     emit(state.copyWith(chat: merged));
     return uniqueOlder;
+  }
+
+  // A file can outlive its source. An earlier page may still show the source
+  // if the deletion happened while Realtime was disconnected.
+  Future<void> _forgetFileSource(String id, bool Function() current) async {
+    if (!current()) return;
+    final owner = _cacheOwner;
+    final chatId = _mainChatId;
+    bool keep(Message row) => row.id != id || row.isLocal;
+    if (state.chat.any((row) => !keep(row))) {
+      emit(state.copyWith(chat: state.chat.where(keep).toList()));
+    }
+    if (owner == null || chatId == null || !current()) return;
+    final remembered = _messagesByTeamId[owner.teamId];
+    if (remembered != null) {
+      _rememberTeamChat(remembered.where(keep), allowEmpty: true);
+    }
+    // Remove exactly this row, without replacing other pages or pending sends.
+    final saved = ChatMessageCacheStore.remove(chatId, id, userId: owner.userId);
+    final store = ProjectChatServerCache.qaInstance;
+    if (store != null && owner.belongsTo(store.scope)) {
+      try {
+        // A verified SQLite page is indivisible. Only the server can replace it.
+        if (await store.invalidate(chatId) && current()) {
+          unawaited(_refreshDurableChat(chatId));
+        }
+      } catch (_) {}
+    }
+    await saved;
+    if (!current()) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!current()) return;
+      final raw = prefs.getString(_teamChatSnapshotKey);
+      if (raw == null) return;
+      final rows = jsonDecode(raw);
+      if (rows is! List) return;
+      final count = rows.length;
+      rows.removeWhere((row) =>
+          row is Map && row['chat_id'] == chatId && row['id'] == id);
+      if (count != rows.length) {
+        await prefs.setString(_teamChatSnapshotKey, jsonEncode(rows));
+      }
+    } catch (_) {}
   }
 
   /// Loads chat history until [messageId] is present (bounded). Uses authorized APIs only.
@@ -1196,16 +1250,28 @@ class TeamCubit extends Cubit<TeamState> {
 
     if (!verifyFileOrigin && contains(state.chat)) return true;
 
+    final owner = _cacheOwner, ticket = owner?.capture();
+    final teamId = state.team.id;
+    bool current() => !_closing && !isClosed && teamId == state.team.id &&
+        (_authScope == null ||
+            (owner != null && ticket != null && owner.isCurrent(ticket)));
+    if (!current()) return false;
     final direct = verifyFileOrigin
-        ? await repo.loadFileSourceMessage(state.team.id, target)
-        : await repo.loadMessageById(state.team.id, target);
-    if (isClosed || (verifyFileOrigin && direct == null)) return false;
+        ? await repo.loadFileSourceMessage(teamId, target)
+        : await repo.loadMessageById(teamId, target);
+    if (!current()) return false;
+    // Only a completed source check can invalidate a cached message.
+    // Transport failures propagate to the retry UI without evicting anything.
+    if (verifyFileOrigin && direct == null) {
+      await _forgetFileSource(target, current);
+      return false;
+    }
     if (direct != null) {
       if (verifyFileOrigin) {
         for (var page = 0; page < maxOlderPages && state.chat.isNotEmpty &&
             direct.at.isBefore(state.chat.first.at); page++) {
           final older = await loadOlderMessages();
-          if (isClosed) return false;
+          if (!current()) return false;
           if (older.isEmpty) break;
         }
       }
@@ -1216,10 +1282,11 @@ class TeamCubit extends Cubit<TeamState> {
     for (var page = 0; page < maxOlderPages; page++) {
       if (state.chat.isEmpty) break;
       final older = await loadOlderMessages(limit: 50);
-      if (isClosed || older.isEmpty) break;
+      if (!current()) return false;
+      if (older.isEmpty) break;
       if (contains(state.chat)) return true;
-      final loaded = await repo.loadMessageById(state.team.id, target);
-      if (isClosed) return false;
+      final loaded = await repo.loadMessageById(teamId, target);
+      if (!current()) return false;
       if (loaded != null) {
         emit(state.copyWith(chat: _mergeCachedChat([...state.chat, loaded])));
         return true;

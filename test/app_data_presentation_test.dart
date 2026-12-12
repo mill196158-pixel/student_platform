@@ -14,20 +14,21 @@ void main() {
   final captureDirectory = Platform.environment['STUDENT_APP_DATA_CAPTURES'];
   final captureBefore = Platform.environment['STUDENT_APP_DATA_BEFORE'] == '1';
 
-  if (captureDirectory != null) {
-    setUpAll(() async {
-      final text = FontLoader('packages/student_ui/WorkspaceSans')
-        ..addFont(rootBundle
-            .load('packages/student_ui/assets/fonts/NotoSans-Regular.ttf'));
-      final icons = FontLoader('MaterialIcons')
-        ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
-      await Future.wait([text.load(), icons.load()]);
-    });
-  }
+  // Layout must use the shipped Cyrillic glyph metrics in every run. Flutter's
+  // Ahem test font wraps the title differently on a narrow toolbar.
+  setUpAll(() async {
+    final text = FontLoader('packages/student_ui/WorkspaceSans')
+      ..addFont(rootBundle
+          .load('packages/student_ui/assets/fonts/NotoSans-Regular.ttf'));
+    final icons = FontLoader('MaterialIcons')
+      ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
+    await Future.wait([text.load(), icons.load()]);
+  });
 
   for (final (name, brightness, width, scale, withBack) in [
     ('narrow-large-light', Brightness.light, 320.0, 1.6, true),
     ('narrow-large-dark', Brightness.dark, 320.0, 1.6, true),
+    ('narrow-extra-large-light', Brightness.light, 320.0, 2.0, true),
     ('narrow-extra-large-dark', Brightness.dark, 320.0, 2.0, true),
     ('regular-light', Brightness.light, 390.0, 1.0, false),
   ]) {
@@ -99,7 +100,15 @@ void main() {
       if (captureBefore) return;
 
       final title = find.text('Данные приложения');
-      expect(tester.getCenter(title).dx, closeTo(width / 2, 0.5));
+      final bounds = tester.getRect(title);
+      final bar = tester.getRect(find.byType(AppBar));
+      expect(bounds.center.dx, closeTo(width / 2, 0.5));
+      expect(bounds.top, greaterThanOrEqualTo(tester.view.padding.top));
+      expect(bounds.bottom, lessThanOrEqualTo(bar.bottom));
+      if (withBack) {
+        final back = tester.getRect(find.byTooltip('Назад'));
+        expect(bounds.left, greaterThanOrEqualTo(back.right));
+      }
       expect(tester.renderObject<RenderParagraph>(title).didExceedMaxLines,
           isFalse);
       for (final removed in [
@@ -116,6 +125,8 @@ void main() {
         await tester.pumpAndSettle();
       }
       expect(clear.hitTestable(), findsOneWidget);
+      final action = tester.getRect(find.byType(OutlinedButton));
+      expect(action.intersect(tester.getRect(clear)), tester.getRect(clear));
       expect(find.text('12.4 МБ'), findsOneWidget);
       await tester.tap(clear);
       await tester.pumpAndSettle();

@@ -4,8 +4,9 @@ Usage: python scripts/qa_local_online_subject_chat.py --fresh --file-origin
 Use --push-same, --switch, --ui-paging, --paging, --restart, --ack-crash,
 --clean-device, --drafts or --events for the other journeys. Add --online-restart-probe
 to --restart on Windows to hold the server page during a third process launch. Accepts an existing local QA config
-instead of --fresh. Prepare the public chat fixture before starting; --events
-also needs the scoped Realtime publication from qa_local_dm_messages.dm_schema.
+instead of --fresh. Fresh accounts lease missing local chat RPCs for send/list
+tests and a scoped Realtime publication for --events. Existing configurations
+still require the prepared local chat fixture.
 """
 from contextlib import contextmanager, nullcontext
 import json
@@ -141,6 +142,14 @@ def run_fresh(args):
             recipientId=uid, login=login, email=email, password=password,
             peerId=peer, peerEmail=peer_email, peerPassword=peer_password,
             anonKey=status["ANON_KEY"], port=55321)), encoding="utf-8")
+        if set(args) & {"--switch", "--ui-paging", "--paging", "--ack", "--ack-crash", "--events"}:
+            from qa_local_dm_messages import chat_journey_rpcs, dm_schema, value
+            stack.enter_context(chat_journey_rpcs())
+            if "--events" in args and value("""
+                select not exists (select 1 from pg_publication_tables
+                  where pubname='supabase_realtime' and schemaname='public'
+                    and tablename='messages');""") == "t":
+                stack.enter_context(dm_schema((uid, peer)))
         return subprocess.call([sys.executable, __file__, str(config), *args], cwd=ROOT)
 
 

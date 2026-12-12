@@ -917,7 +917,8 @@ publication, Storage path and revision. A fresh installation uses the local
 cover as soon as it receives the publication metadata. No article is created
 from the asset alone. Home still loads without waiting for the news request.
 The welcome card and tap target appear with the decoded frame, and a tap can
-reuse that frame in the reader. Other publications keep their existing fallback.
+reuse that frame in the reader. Other editions of this publication and other
+articles keep their text and reader navigation available on image failure.
 Clearing downloaded copies leaves the packaged JPEG in place. It can only be
 shown again when the welcome publication is still eligible to appear.
 

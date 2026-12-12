@@ -39,6 +39,7 @@ class HomeDashboardService {
   static const _welcomeCoverPath =
       'news/11c2995c-a5c0-40d3-87e2-422fa479543a/02013116-6a91-4e5f-9b4e-bddc90a1ba32.jpg';
   static const _welcomeCoverRevision = '2026-11-06T11:38:39.653775Z';
+  static Uint8List? _bundledWelcomeBytes;
 
   HomeDashboardService({
     SupabaseClient? client,
@@ -141,7 +142,6 @@ class HomeDashboardService {
   final HomeSnapshotCache? _snapshotCache;
   final HomeSnapshotCache? _projectSnapshotCache;
   final _preparedCovers = <String, (NewsImageCacheKey, (int, int), Uint8List)>{};
-  Future<Uint8List?>? _welcomeCover;
   (String?, int?)? _preparedCoverOwner;
   bool _disposed = false;
   int _loadRevision = 0;
@@ -506,10 +506,13 @@ class HomeDashboardService {
     final rowsBeforeFirstFrame = readyRows;
     // A response that already completed can supply metadata to a fresh
     // install. Home never waits for the feed or its image download here.
-    final local = cached.isEmpty && rowsBeforeFirstFrame != null
-        ? await _applyBundledWelcomeCover(
-            rowsBeforeFirstFrame.map(mapPublishedNews).toList(), current)
-        : cached;
+    // A timeout or an older article beyond the four eager thumbnails can
+    // yield metadata only. Resolve the bundled edition independently of disk.
+    final local = await restoreBundledWelcomeCover(
+        cached.isEmpty && rowsBeforeFirstFrame != null
+            ? rowsBeforeFirstFrame.map(mapPublishedNews).toList()
+            : cached,
+        current);
     if (!current()) return;
     onLocalReady(local);
     final rows = await refreshing;
@@ -542,7 +545,7 @@ class HomeDashboardService {
         });
     if (!current()) return;
     final prior = {for (final item in local) item.id: item};
-    final merged = await _applyBundledWelcomeCover(_retainCurrentCovers([
+    final merged = await restoreBundledWelcomeCover(_retainCurrentCovers([
       for (final item in fresh)
         item.copyWith(imageBytes: prior[item.id]?.imageBytes),
     ]), current);
@@ -617,33 +620,40 @@ class HomeDashboardService {
     }
   }
 
-  bool _matchesBundledWelcomeCover(HomeNewsItem item) =>
-      item.id == _welcomeNewsId &&
-      item.usesImage &&
+  static bool isWelcomeImage(HomeNewsItem item) =>
+      item.id == _welcomeNewsId && item.usesImage;
+
+  static bool matchesBundledWelcomeCover(HomeNewsItem item) =>
+      isWelcomeImage(item) &&
       item.imageCacheKey?.path == _welcomeCoverPath &&
       item.updatedAt == DateTime.parse(_welcomeCoverRevision);
 
-  Future<Uint8List?> _loadBundledWelcomeCover() async {
+  // Clearing downloaded images must only preserve bytes from the shipped
+  // asset, never a downloaded copy with the same publication ID.
+  static bool hasBundledWelcomeCover(HomeNewsItem item) =>
+      item.imageBytes != null &&
+      identical(item.imageBytes, _bundledWelcomeBytes) &&
+      matchesBundledWelcomeCover(item);
+
+  static Future<Uint8List?> _loadBundledWelcomeCover() async {
+    if (_bundledWelcomeBytes != null) return _bundledWelcomeBytes;
     try {
       final data = await rootBundle.load('assets/images/welcome_news_cover.jpg');
-      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      return _bundledWelcomeBytes ??=
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
     } catch (_) {
       return null;
     }
   }
 
-  Future<List<HomeNewsItem>> _applyBundledWelcomeCover(
+  static Future<List<HomeNewsItem>> restoreBundledWelcomeCover(
       List<HomeNewsItem> items, bool Function() current) async {
-    final index = items.indexWhere(_matchesBundledWelcomeCover);
+    final index = items.indexWhere(matchesBundledWelcomeCover);
     if (index == -1 || !current()) return items;
     final item = items[index];
-    final key = item.imageCacheKey!;
-    final version = _publicImages.displayVersion(key);
-    final bytes = await (_welcomeCover ??= _loadBundledWelcomeCover());
-    if (bytes == null || !current() || version != _publicImages.displayVersion(key)) {
-      return items;
-    }
-    _preparedCovers[item.id] = (key, version, bytes);
+    if (hasBundledWelcomeCover(item)) return items;
+    final bytes = await _loadBundledWelcomeCover();
+    if (bytes == null || !current()) return items;
     return [...items]..[index] = item.copyWith(imageBytes: bytes);
   }
 
@@ -657,6 +667,9 @@ class HomeDashboardService {
 
   bool _preparedCover(HomeNewsItem item, NewsImageCacheKey key,
       {bool allowPreviousVersion = false}) {
+    if (item.imageBytes != null && identical(item.imageBytes, _bundledWelcomeBytes)) {
+      return matchesBundledWelcomeCover(item);
+    }
     final known = _preparedCovers[item.id];
     return known != null && known.$1.path == key.path &&
         (allowPreviousVersion || known.$1.version == key.version) &&
@@ -693,11 +706,10 @@ class HomeDashboardService {
           // The shipped photo is only selected for the exact published
           // revision. Authorization and the article itself still come from
           // the current feed or an authorized offline snapshot.
-          if (_matchesBundledWelcomeCover(item)) {
-            final bundled = await (_welcomeCover ??= _loadBundledWelcomeCover());
-            if (current?.call() == false || version != _publicImages.displayVersion(key)) continue;
+          if (matchesBundledWelcomeCover(item)) {
+            final bundled = await _loadBundledWelcomeCover();
+            if (current?.call() == false) continue;
             if (bundled != null) {
-              if (keepPrepared) _preparedCovers[item.id] = (key, version, bundled);
               out[index] = item.copyWith(imageBytes: bundled);
               onReady?.call(index, out[index]);
               continue;

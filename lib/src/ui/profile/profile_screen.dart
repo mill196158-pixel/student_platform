@@ -103,7 +103,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   static const Duration _pollEvery = Duration(seconds: 20);
   AppConnectionStatus? _connection;
   bool _watchingConnection = false;
-  bool _pollInFlight = false;
+  int? _pollGeneration;
   bool _repollPending = false;
   DateTime? _lastPollStartedAt;
 
@@ -594,6 +594,8 @@ class _ProfileScreenState extends State<ProfileScreen>
     _visibleCarouselCardId = null;
     _feedExpiryTimer?.cancel();
     _lastPollStartedAt = null;
+    _pollGeneration = null;
+    _repollPending = false;
     _feedLoadGeneration++;
     _feedRefresh = null;
     _recordedFeedImpressions.clear();
@@ -786,23 +788,23 @@ class _ProfileScreenState extends State<ProfileScreen>
     };
   }
 
-  Future<void> _pollOnce() async {
+  Future<void> _pollOnce({bool requested = false}) async {
     if (_connection?.value == false) return;
     final id = _onlineOwner;
     final generation = _onlineProfileGeneration;
     if (id == null || !_isOnlineProfileCurrent(id, generation)) return;
     final now = DateTime.now();
     final lastStartedAt = _lastPollStartedAt;
-    if (lastStartedAt != null &&
+    if (!requested && lastStartedAt != null &&
         now.difference(lastStartedAt) < const Duration(seconds: 2)) {
       return;
     }
-    if (_pollInFlight) {
+    if (_pollGeneration == generation) {
       _repollPending = true;
       return;
     }
     _lastPollStartedAt = now;
-    _pollInFlight = true;
+    _pollGeneration = generation;
     debugPrint('${_ts()} [Profile] pollOnce begin');
     try {
       // не обновляем сессию на каждом тике — это медленно
@@ -817,9 +819,9 @@ class _ProfileScreenState extends State<ProfileScreen>
       if (!_isOnlineProfileCurrent(id, generation)) return;
 
       final (fc, rc) = fr;
-      final newFriends = fc ?? 0;
-      final newReq = rc ?? 0;
-      final newUnread = ut ?? 0;
+      final newFriends = fc ?? _friendsCount;
+      final newReq = rc ?? _requestsCount;
+      final newUnread = ut ?? _unreadTotal;
       if (newFriends != _friendsCount ||
           newReq != _requestsCount ||
           newUnread != _unreadTotal) {
@@ -833,75 +835,48 @@ class _ProfileScreenState extends State<ProfileScreen>
       debugPrint('${_ts()} [Profile] pollOnce error: $e');
     } finally {
       debugPrint('${_ts()} [Profile] pollOnce end');
-      _pollInFlight = false;
-      if (_repollPending) {
-        _repollPending = false;
-        // ignore: discarded_futures
-        _pollOnce();
+      if (_pollGeneration == generation) {
+        _pollGeneration = null;
+        if (_repollPending) {
+          _repollPending = false;
+          unawaited(_pollOnce(requested: true));
+        }
       }
     }
   }
 
-  // безопасное преобразование значений из RPC к int
-  int _asInt(dynamic v) {
-    if (v is int) return v;
-    if (v is double) return v.toInt();
-    if (v is String) return int.tryParse(v) ?? 0;
-    return 0;
+  // Missing or malformed counters are not evidence that the inbox is empty.
+  int? _counter(Object? value) {
+    final number = value is num && value.isFinite && value == value.toInt()
+        ? value.toInt()
+        : int.tryParse(value.toString());
+    return number != null && number >= 0 ? number : null;
   }
 
-  // friends + requests via RPC
   Future<(int?, int?)> _fetchFriendsAndRequests(String userId) async {
     try {
       final res = await _sb.rpc('get_profile_counters',
           params: {'p_uid': userId}).timeout(const Duration(seconds: 30));
-      debugPrint(
-          '${_ts()} [Counters] rpc=get_profile_counters -> ${res.runtimeType} $res');
-
-      int friends = 0;
-      int requests = 0;
-
-      if (res is List && res.isNotEmpty) {
-        final m = Map<String, dynamic>.from(res.first as Map);
-        friends = _asInt(m['friends_count']);
-        requests = _asInt(m['requests_count']);
-      } else if (res is Map) {
-        final m = Map<String, dynamic>.from(res);
-        friends = _asInt(m['friends_count']);
-        requests = _asInt(m['requests_count']);
-      }
-
-      return (friends, requests);
+      final row = res is List ? res.firstOrNull : res;
+      if (row is! Map) return (null, null);
+      return (_counter(row['friends_count']), _counter(row['requests_count']));
     } catch (e) {
       debugPrint('${_ts()} [Counters] error: $e');
       return (null, null);
     }
   }
 
-  // unread (сумма по всем main chat’ам)
   Future<int?> _fetchUnreadTotal() async {
     try {
       final res =
           await _sb.rpc('unread_total').timeout(const Duration(seconds: 30));
-      if (res is int) return res;
-      if (res is num) return res.toInt();
-      if (res is Map) {
-        final m = Map<String, dynamic>.from(res);
-        final key = m.keys.firstWhere(
-          (k) => k.contains('unread'),
-          orElse: () => m.keys.first,
-        );
-        return _asInt(m[key]);
-      }
-      if (res is List && res.isNotEmpty) {
-        final m = Map<String, dynamic>.from(res.first as Map);
-        final key = m.keys.firstWhere(
-          (k) => k.contains('unread'),
-          orElse: () => m.keys.first,
-        );
-        return _asInt(m[key]);
-      }
-      return 0;
+      final row = res is List ? res.firstOrNull : res;
+      if (row is! Map) return _counter(row);
+      final key = row.keys.whereType<String>().firstWhere(
+            (key) => key.contains('unread'),
+            orElse: () => row.length == 1 ? row.keys.single.toString() : '',
+          );
+      return _counter(row[key]);
     } catch (e) {
       debugPrint('${_ts()} [UnreadTotal] error: $e');
       return null;
@@ -983,7 +958,7 @@ class _ProfileScreenState extends State<ProfileScreen>
       if (!current()) return;
       await Future.wait([
         _refreshHeader(),
-        _pollOnce(),
+        _pollOnce(requested: refreshFeedNow),
         if (!feedPrepared) _refreshFeed(supersede: refreshFeedNow),
       ]);
     } catch (e) {
@@ -1392,7 +1367,7 @@ class _ProfileScreenState extends State<ProfileScreen>
               );
               if (!mounted) return;
               await _ensureSession();
-              await _pollOnce();
+              await _pollOnce(requested: true);
             },
             onFriendsTap: () async {
               if (_connection?.value == false) {
@@ -1404,7 +1379,7 @@ class _ProfileScreenState extends State<ProfileScreen>
               );
               if (!mounted) return;
               await _ensureSession();
-              await _pollOnce();
+              await _pollOnce(requested: true);
             },
           ),
         ),

@@ -9,9 +9,11 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/themes/themes.dart';
+import 'package:student_platform/src/ui/chats/core/forward_author_proof_cache.dart';
 import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
 import 'package:student_platform/src/ui/learning/models/team.dart';
 import 'package:student_platform/src/ui/learning/state/team_cubit.dart';
@@ -20,6 +22,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 const _local = 'http://127.0.0.1:55321';
 
 class _LocalSockets extends HttpOverrides {}
+
+class _ArchivePaths extends PathProviderPlatform {
+  _ArchivePaths(this.support);
+  final Directory support;
+
+  @override
+  Future<String> getApplicationSupportPath() async => support.path;
+}
 
 // Flutter uses its real HTTP client; only the REST origin changes to select the
 // per-run PostgREST container. Sign-in still goes to the local GoTrue instance.
@@ -61,6 +71,14 @@ void main() {
     expect(schema, matches(RegExp(r'^e2e_archive_[0-9a-f]{12}$')));
     final accounts = data['accounts'] as List;
     final chat = data['chat'] as String;
+    // Keep the real durable author-proof store isolated from the desktop app.
+    final oldPaths = PathProviderPlatform.instance;
+    final support = await Directory.systemTemp.createTemp('student-archive-');
+    PathProviderPlatform.instance = _ArchivePaths(support);
+    addTearDown(() async {
+      PathProviderPlatform.instance = oldPaths;
+      await support.delete(recursive: true);
+    });
     final transport = _ArchiveClient(data['restPort'] as int);
     SharedPreferences.setMockInitialValues({});
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -171,9 +189,22 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpWidget(
           const AuthSessionScopeHost(child: SizedBox(key: Key('ready'))));
-      await AuthSessionScopeHost.maybeRead(
-              tester.element(find.byKey(const Key('ready'))))!
-          .ready;
+      final scope = AuthSessionScopeHost.maybeRead(
+          tester.element(find.byKey(const Key('ready'))))!;
+      await scope.ready;
+      final proofKey = ForwardAuthorProofCache.sourceKey(
+          scope: scope,
+          owner: scope.capture()!,
+          project: _local,
+          chatId: chat,
+          messageId: firstId,
+          authorId: peer.auth.currentUser!.id);
+      expect(proofKey, isNotNull,
+          reason: 'Local owner session must match the archive project');
+      final proofs = ForwardAuthorProofCache.instance;
+      await proofs.initialize();
+      expect(proofs.isDenied(proofKey), isFalse,
+          reason: 'The archive requires a readable application support directory');
       const team = Team(
           id: 'archive-host', name: '', teacher: '', groupCode: '', icon: '');
       await tester.pumpWidget(AuthSessionScopeHost(
@@ -230,11 +261,17 @@ void main() {
       await openArchive();
       await tap(find.text('Личные'));
       await wait(find.text(peerName));
+      final check = proofs.beginCheck(proofKey!);
+      await proofs.remember(proofKey, peerName, check);
+      proofs.endCheck(proofKey, check);
+      expect(proofs.peek(proofKey), peerName,
+          reason: 'The original author must be persisted before hiding');
       await archivedMenu('Удалить у себя');
       await tap(find.text('Отмена'));
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsNothing);
       expect(find.text(before), findsOneWidget);
+      expect(proofs.peek(proofKey), peerName);
       expect((await rows(owner, archived: true)).single['last_message_id'],
           firstId);
       await archivedMenu('Удалить у себя');
@@ -245,6 +282,10 @@ void main() {
       expect((await rows(peer)).single['last_message_id'], firstId);
       expect(await history(owner), isEmpty);
       expect(await history(peer), [firstId]);
+      expect(proofs.peek(proofKey), isNull);
+      expect(proofs.isDenied(proofKey), isTrue);
+      expect(proofs.isLookupBlocked(proofKey), isFalse,
+          reason: 'The confirmed hide must release its pending hold');
       await tap(find.byType(BackButton));
       await wait(find.text('Сообщения'));
       await pull();
@@ -266,6 +307,24 @@ void main() {
       expect(await rows(owner, archived: true), isEmpty);
       expect(await history(owner), [latest]);
       expect(await history(peer), containsAll([firstId, latest]));
+      final newestKey = ForwardAuthorProofCache.sourceKey(
+          scope: scope,
+          owner: scope.capture()!,
+          project: _local,
+          chatId: chat,
+          messageId: latest,
+          authorId: peer.auth.currentUser!.id);
+      expect(newestKey, isNotNull);
+      final reopened = ForwardAuthorProofCache();
+      try {
+        await reopened.initialize();
+        expect(reopened.peek(proofKey), isNull);
+        expect(reopened.isDenied(proofKey), isTrue);
+        expect(reopened.isDenied(newestKey), isFalse,
+            reason: 'The durable hide must not block newly received messages');
+      } finally {
+        reopened.dispose();
+      }
       debugPrint(
           'PASS ARCH-05 new peer message restores DM on pull-to-refresh with only one new unread');
     } finally {

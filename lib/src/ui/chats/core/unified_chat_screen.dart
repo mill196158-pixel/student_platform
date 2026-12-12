@@ -195,6 +195,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
   // ===== DM Draft state =====
   String? _currentChatIdDm;
+  VoidCallback? _leaveActiveChat;
   final _accountDraftStore = AccountDraftStore();
   DraftSessionOwner? _draftOwnerDm;
   DraftSessionSeed? _draftSeedDm;
@@ -255,10 +256,16 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
   AppConnectionStatus? _connection;
   bool _serverUnavailable = false;
+  bool _chatRouteCurrent = true;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final wasCurrent = _chatRouteCurrent;
+    _chatRouteCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    if (!_initialCachedOnly && !wasCurrent && _chatRouteCurrent) {
+      _scheduleSeenCheck();
+    }
     final next = _initialCachedOnly ? null : AppConnectionStatusHost.maybeOf(context);
     if (identical(next, _connection)) return;
     _connection?.removeListener(_onConnectionChanged);
@@ -270,6 +277,9 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   void _onConnectionChanged() {
     if (!mounted) return;
     final reachable = _connection?.value;
+    if (_serverUnavailable && reachable == true && _chatRouteCurrent) {
+      _scheduleSeenCheck();
+    }
     if (reachable != null) _serverUnavailable = !reachable;
     if (reachable == true) _draftWriterDm?.resumePersistence();
     if (_serverUnavailable) {
@@ -423,12 +433,24 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     });
     String cid;
     try {
+      final owner = widget.service.currentUserId;
       if (_isDm) await _loadDmBlockRelationship();
       if (!mounted) return;
       cid = await widget.service.ensureChatId();
       if (!mounted) return;
       _currentChatIdDm = cid;
-      ActiveChatTracker.instance.enter(cid);
+      final route = ModalRoute.of(context);
+      _leaveActiveChat?.call();
+      _leaveActiveChat = ActiveChatTracker.instance.enter(
+        cid,
+        isCurrentRoute: () =>
+            mounted &&
+            route?.isCurrent == true &&
+            identical(_screenService, widget.service) &&
+            owner.isNotEmpty &&
+            owner == widget.service.currentUserId &&
+            _autoWorkCurrent,
+      );
       if (!_draftRestored) {
         await _restoreDraftDm();
         if (!mounted) return;
@@ -484,7 +506,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       super.dispose();
       return;
     }
-    ActiveChatTracker.instance.leave(_currentChatIdDm);
+    _leaveActiveChat?.call();
     try {
       final list = widget.service.currentMessages;
       if (list.isNotEmpty && _autoWorkCurrent && _chatScroll.atBottom()) _markReadSafely(list.last.id);
@@ -1626,11 +1648,13 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _markLastSeenIfNeeded() async {
-    if (!mounted) return;
-    if (!_chatScroll.atBottom()) return;
+    if (!mounted || !_chatRouteCurrent || _serverUnavailable ||
+        !identical(_screenService, widget.service) ||
+        _draftSeedDm?.matchesCurrentIdentity == false) return;
     final list = widget.service.currentMessages;
     if (list.isEmpty) return;
     final last = list.last;
+    if (_lastRenderedLastId != last.id || !_chatScroll.showsLatest(last.id)) return;
     await _markReadSafely(last.id);
   }
 

@@ -27,6 +27,12 @@ class _Notifications implements AppNotificationsApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+Future<void> _renderBadge(WidgetTester tester) async {
+  // Let the async unreadCount continuation request a frame before drawing it.
+  await tester.idle();
+  await tester.pump();
+}
+
 void main() {
   testWidgets('badge preserves confirmed count on error and rejects stale owner', (tester) async {
     final dashboard = ProgressiveDashboard();
@@ -39,31 +45,36 @@ void main() {
     dashboard.updates.single(partial('a', 'Alice'));
     await tester.pump();
     notifications.requests.single.complete(5);
-    await tester.pump();
+    await _renderBadge(tester);
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 5);
 
     InAppNotificationBus.instance.requestBadgeRefresh();
     await tester.pump();
+    expect(notifications.requests, hasLength(2));
     notifications.requests.last.completeError(StateError('network'));
-    await tester.pump();
+    await _renderBadge(tester);
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 5);
 
     InAppNotificationBus.instance.requestBadgeRefresh();
     await tester.pump();
+    expect(notifications.requests, hasLength(3));
     notifications.requests.last.complete(0);
-    await tester.pump();
+    await _renderBadge(tester);
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 0);
 
     InAppNotificationBus.instance.requestBadgeRefresh();
     await tester.pump();
+    expect(notifications.requests, hasLength(4));
     final stale = notifications.requests.last;
     dashboard.user = 'b';
     InAppNotificationBus.instance.requestBadgeRefresh();
     await tester.pump();
+    expect(notifications.requests, hasLength(5));
     notifications.requests.last.complete(2);
-    await tester.pump();
+    await _renderBadge(tester);
+    expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 2);
     stale.complete(9);
-    await tester.pump();
+    await _renderBadge(tester);
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 2);
     dashboard.requests.single.complete(partial('b', 'Bob'));
     promo.pending.complete(await promo.loadCached());
@@ -71,7 +82,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('initial session readiness starts a badge query', (tester) async {
+  testWidgets('badge survives duplicate auth signals and resets for a new session', (tester) async {
     final events = StreamController<AuthState>.broadcast(sync: true);
     Session sessionFor(String sid, int version) {
       String part(Object value) => base64Url.encode(utf8.encode(jsonEncode(value))).replaceAll('=', '');
@@ -95,28 +106,44 @@ void main() {
     expect(notifications.requests, isEmpty);
     events.add(AuthState(AuthChangeEvent.initialSession, session));
     await tester.pump();
-    expect(notifications.requests, isNotEmpty);
-    for (final request in notifications.requests) { request.complete(3); }
+    expect(notifications.requests, hasLength(1));
+    // Same credentials, dashboard still pending. This event must not drop
+    // the only valid badge response while the dashboard coalesces its load.
+    events.add(AuthState(AuthChangeEvent.userUpdated, session));
+    await tester.pump();
+    notifications.requests.single.complete(3);
     dashboard.updates.last(partial('a', 'Alice'));
     for (final request in dashboard.requests) { request.complete(partial('a', 'Alice')); }
     promo.pending.complete(await promo.loadCached());
-    await tester.pump();
+    await _renderBadge(tester);
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 3);
     session = sessionFor('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 2);
     events.add(AuthState(AuthChangeEvent.tokenRefreshed, session));
     await tester.pump();
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 3);
-    final refreshRequest = notifications.requests.last;
-    if (!refreshRequest.isCompleted) refreshRequest.completeError(StateError('offline'));
-    await tester.pump();
+    expect(notifications.requests, hasLength(2));
+    notifications.requests.last.completeError(StateError('offline'));
+    await _renderBadge(tester);
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 3);
+    InAppNotificationBus.instance.requestBadgeRefresh();
+    await tester.pump();
+    expect(notifications.requests, hasLength(3));
+    final previousSession = notifications.requests.last;
     session = sessionFor('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 3);
     events.add(AuthState(AuthChangeEvent.tokenRefreshed, session));
     await tester.pump();
+    // The old session's dashboard must be gone before fresh data arrives.
+    expect(find.byType(StudentHomeView), findsNothing);
+    expect(notifications.requests, hasLength(4));
+    dashboard.updates.last(partial('a', 'Alice'));
+    await _renderBadge(tester);
     expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 0);
-    for (final request in notifications.requests) {
-      if (!request.isCompleted) request.complete(0);
-    }
+    previousSession.complete(9);
+    await _renderBadge(tester);
+    expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 0);
+    notifications.requests.last.complete(4);
+    await _renderBadge(tester);
+    expect(tester.widget<StudentHomeView>(find.byType(StudentHomeView)).notificationCount, 4);
     for (final request in dashboard.requests) {
       if (!request.isCompleted) request.complete(partial('a', 'Alice'));
     }

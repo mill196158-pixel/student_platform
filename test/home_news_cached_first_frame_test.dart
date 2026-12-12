@@ -337,6 +337,33 @@ void main() {
     expect(find.descendant(of: card, matching: find.byType(RawImage)),
         findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
+    // The reader can open an older article outside the first four thumbnails
+    // while the feed request is still stalled. It must have the bundled photo.
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('${PublishedNewsCache.keyPrefix}__$_owner', jsonEncode([
+      for (var i = 0; i < 4; i++)
+        {'id': 'text-$i', 'title': 'Новость $i', 'variant': 'gradientText'},
+      {
+        'id': '9658bbcf-7fc8-48cc-ae1f-21b1a0ad1523',
+        'title': 'Новое приложение',
+        'created_at': '2026-07-22T11:17:12.921959Z',
+        'updated_at': '2026-11-06T11:38:39.653775Z',
+        'variant': 'imageOverlay',
+        'image_path':
+            'news/11c2995c-a5c0-40d3-87e2-422fa479543a/02013116-6a91-4e5f-9b4e-bddc90a1ba32.jpg',
+      },
+    ]));
+    await restart();
+    final feed = tester.widget<StudentHomeView>(dashboard).data.news;
+    expect(feed, hasLength(5));
+    expect(feed.last.title, 'Новое приложение');
+    final shipped = await tester.runAsync(
+        () => rootBundle.load('assets/images/welcome_news_cover.jpg'));
+    expect(feed.last.imageBytes, isNotNull);
+    expect(feed.last.imageBytes, shipped!.buffer.asUint8List(
+        shipped.offsetInBytes, shipped.lengthInBytes));
+    expect(networkImageRequests, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
     service.dispose();
     releaseOfflineRequest.complete();
     await tester.pump();

@@ -446,7 +446,13 @@ void main() {
           final preview = find.descendant(
               of: cachedComposer, matching: find.textContaining(value));
           await wait(preview);
-          expect(preview.hitTestable(), findsOneWidget);
+          // A read-only preview is painted inside IgnorePointer. Verify its
+          // on-screen geometry separately from the intentionally disabled input.
+          final bounds = tester.getRect(preview);
+          expect(bounds.isEmpty, isFalse);
+          expect(tester.getRect(screen).contains(bounds.center), isTrue);
+          expect(tester.getRect(cachedComposer).contains(bounds.center), isTrue);
+          expect(preview.hitTestable(), findsNothing);
           expect(tester.widget<CachedChatComposer>(cachedComposer).draftText,
               value);
           final gate = tester.widget<ChatComposerGate>(find.descendant(

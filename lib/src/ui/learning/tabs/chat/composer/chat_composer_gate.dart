@@ -12,24 +12,24 @@ class ChatComposerGate extends StatelessWidget {
     required Widget this.child,
     this.status,
     this.onRetry,
-  }) : draftPreview = null;
+  }) : previewText = null;
 
   const ChatComposerGate.placeholder({
     super.key,
     required String this.status,
     this.onRetry,
-    this.draftPreview,
+    this.previewText,
   }) : child = null;
 
   final Widget? child;
   final String? status;
   final VoidCallback? onRetry;
-  final String? draftPreview;
+  final String? previewText;
 
   @override
   Widget build(BuildContext context) {
     final label = status;
-    final composer = child ?? Composer.preview(previewText: draftPreview);
+    final composer = child ?? Composer.preview(previewText: previewText);
     if (label == null) return composer;
 
     return Stack(

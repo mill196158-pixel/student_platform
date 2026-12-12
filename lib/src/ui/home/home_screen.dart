@@ -178,7 +178,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ];
 
   List<HomeNewsItem> _clearNewsBytes(List<HomeNewsItem> items) => [
-        for (final item in items) item.copyWith(clearImageBytes: true),
+        for (final item in items)
+          if (HomeDashboardService.hasBundledWelcomeCover(item))
+            item
+          else
+            item.copyWith(clearImageBytes: true),
       ];
 
   void _presentDashboard(HomeDashboardData next,
@@ -284,14 +288,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _ownsService = widget.dashboardService == null;
     _service = widget.dashboardService ?? _createDashboardService(source);
     _serviceInitialized = true;
+    // Session readiness also notifies _onAuthScopeChanged. Its dashboard load
+    // owns the initial badge request, including when capture() is still null here.
     unawaited(_load());
-    if (source != null && source.capture() == null) {
-      unawaited(source.ready.then((_) {
-        if (mounted && identical(_authScope, source) && source.capture() != null) {
-          return _refreshUnreadBadge();
-        }
-      }));
-    }
   }
 
   HomeDashboardService _createDashboardService(AuthSessionScope? scope) =>
@@ -318,9 +317,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _queuedCachedReload = null;
     _lateOptionalContent.clear();
     _bindContentCapabilities();
-    _badgeRevision++;
     final scope = _authScope;
     final owner = scope?.capture();
+    // Duplicate auth signals can reuse the in-flight dashboard. In that case
+    // there is no replacement badge request, so preserve the current one.
+    if (owner == null || owner != _loadAuthScope) _badgeRevision++;
     final binding = owner == null ? null : scope?.bindingFor(owner, '${SupabaseConfig.url}/auth/v1');
     final nextBinding = binding == null || scope == null ? null :
         (binding.issuer, binding.userId, binding.sessionId, scope.generation);
@@ -571,15 +572,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
           }
           if (news.isEmpty) return news;
-          if (!currentCovers()) return permittedNews(news);
-          List<HomeNewsItem> verified;
-          try {
-            verified = await _service.validateNewsImages(news)
-                .timeout(const Duration(seconds: 1));
-          } catch (_) {
-            verified = _clearNewsBytes(news);
+          var verified = news;
+          if (currentCovers()) {
+            try {
+              verified = await _service.validateNewsImages(news)
+                  .timeout(const Duration(seconds: 1));
+            } catch (_) {
+              verified = _clearNewsBytes(news);
+            }
           }
-          if (!currentCovers()) return permittedNews(news);
+          // Optional storage can time out or be cleared during validation.
+          // Only the authorized, exact edition can use the shipped JPEG.
+          verified = await HomeDashboardService.restoreBundledWelcomeCover(
+              permittedNews(verified), currentNews);
+          if (!currentNews()) return const [];
           final prior = {
             for (final item in _data?.news ?? const <HomeNewsItem>[])
               item.id: item
@@ -588,6 +594,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             for (final item in verified)
               if (prior[item.id] case final old?
                   when old.imageCacheKey?.id == item.imageCacheKey?.id &&
+                      !HomeDashboardService.hasBundledWelcomeCover(item) &&
                       item.imageBytes != null && listEquals(old.imageBytes, item.imageBytes))
                 item.copyWith(imageBytes: old.imageBytes)
               else
@@ -1113,7 +1120,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   bool _requiresDecodedNewsCover(HomeNewsItem item) =>
-      item.id == '9658bbcf-7fc8-48cc-ae1f-21b1a0ad1523' && item.usesImage;
+      HomeDashboardService.matchesBundledWelcomeCover(item);
 
   List<StudentHomeNews> _presentationNews(List<HomeNewsItem> news) {
     return [
@@ -1411,7 +1418,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
       // The welcome card becomes tappable only after this exact cover is
       // decoded. Reuse it rather than making the tap wait for another decode.
-      if (_requiresDecodedNewsCover(item) &&
+      if (HomeDashboardService.isWelcomeImage(item) &&
           displayedBytes != null &&
           displayedProvider != null &&
           coverStillDisplayed()) {

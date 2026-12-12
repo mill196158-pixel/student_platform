@@ -172,6 +172,9 @@ void main() {
       await tap(find.byTooltip('Выйти'));
       await until(() => home(true) && auth.currentUser == null,
           'Logout did not return to guest');
+      // GoTrue clears local auth before the remote logout request completes.
+      await until(() => transport.logoutResponses.isNotEmpty,
+          'Local auth server did not acknowledge logout');
       expect(
           transport.logoutResponses
               .where((status) => status >= 200 && status < 300),
@@ -180,7 +183,7 @@ void main() {
       expect(prefs.getString('user'), isNull);
     }
 
-    Future<void> checkSavedLimit({required bool choose}) async {
+    Future<void> checkAppData() async {
       await tap(find.text('Профиль'));
       await tap(find.byTooltip('Редактировать'));
       final editor=find.byType(EditProfileScreen);
@@ -194,27 +197,32 @@ void main() {
       try {
         await tester.binding.setSurfaceSize(const Size(350,720));
         await tester.pump(const Duration(milliseconds:350));
-        final scroll=find.descendant(of:find.byType(CacheDiagnosticsScreen),
-            matching:find.byType(Scrollable)).first;
-        if (choose) {
-          final action=find.widgetWithText(OutlinedButton,'Изменить целевой лимит');
-          if (action.evaluate().isEmpty) await tester.scrollUntilVisible(action,150,scrollable:scroll);
-          await until(()=>action.evaluate().isNotEmpty &&
-              tester.widget<OutlinedButton>(action).onPressed!=null,'Cache policy ready');
-          await tap(action);
-          await tap(find.text('250 МБ'));
-        }
-        tester.state<ScrollableState>(scroll).position.jumpTo(0);
-        await until(()=>find.textContaining('250.0 МБ').evaluate().isNotEmpty,'Saved 250 MB limit visible');
-        debugPrint('E2E-091 ${choose ? "set on a narrow screen" : "restored in a new process"} with 160% platform text');
+        final screen = find.byType(CacheDiagnosticsScreen);
+        final title = find.descendant(of: screen, matching: find.text('Данные приложения'));
+        expect(tester.getCenter(title).dx, closeTo(tester.getCenter(screen).dx, 1));
+        expect(find.text('Изменить целевой лимит'), findsNothing);
+        expect(find.text('Дополнительно'), findsNothing);
+        final action = find.widgetWithText(OutlinedButton, 'Очистить кэш');
+        await tap(action);
+        expect(find.text('Очистить кэш?'), findsOneWidget);
+        expect(find.textContaining('сохранённые офлайн-файлы останутся'), findsOneWidget);
+        await tap(find.text('Отмена'));
+        await until(
+            () => find.text('Очистить кэш?').evaluate().isEmpty &&
+                tester.widget<OutlinedButton>(action).onPressed != null,
+            'Clear cancellation did not restore the action');
+        debugPrint('PASS App data at 160% text, confirmation cancelled, '
+            'session ${restoring ? "restored" : "new"}');
       } finally {
         tester.platformDispatcher.clearTextScaleFactorTestValue();
         await tester.binding.setSurfaceSize(null);
       }
       await tester.binding.handlePopRoute();
-      await tester.pump(const Duration(milliseconds:350));
+      await until(() => find.byType(CacheDiagnosticsScreen).evaluate().isEmpty,
+          'App data did not return to profile settings');
       await tester.binding.handlePopRoute();
-      await tester.pump(const Duration(milliseconds:350));
+      await until(() => editor.evaluate().isEmpty,
+          'Profile settings did not close');
     }
 
     Future<void> checkSystemTheme(String marker) async {
@@ -241,12 +249,17 @@ void main() {
         await until(()=>thread.hitTestable().evaluate().isNotEmpty,'Seeded DM in Messages');
         await tester.tap(thread.hitTestable().first);
         await tester.pump(const Duration(milliseconds:350));
-        final composer=find.byWidgetPredicate((w)=>w is TextField && w.decoration?.hintText=='Сообщение');
-        await until(()=>composer.evaluate().isNotEmpty,'Open DM composer');
-        await tester.enterText(composer.first,'Черновик оформления');
+        // The composer is built behind IgnorePointer until the DM opens.
+        final composer = find.byWidgetPredicate((widget) =>
+            widget is TextField && widget.decoration?.hintText == 'Сообщение');
+        final send = find.byTooltip('Отправить');
+        await until(() => composer.hitTestable().evaluate().isNotEmpty &&
+            send.hitTestable().evaluate().isNotEmpty, 'Ready DM composer');
+        await tester.enterText(composer.first, 'Черновик оформления');
+        await tester.pump();
         tester.testTextInput.hide();
-        final send=find.byTooltip('Отправить');
-        await until(()=>send.evaluate().isNotEmpty,'Send action in dark theme');
+        await until(() => find.text('Черновик оформления').evaluate().isNotEmpty &&
+            send.evaluate().isNotEmpty, 'Draft and send action in dark theme');
         final theme=Theme.of(tester.element(composer.first));
         expect(theme.brightness,Brightness.dark);
         final text=theme.colorScheme.onSurface.computeLuminance();
@@ -264,7 +277,7 @@ void main() {
       if (restoring) {
         await confirmAccount(accounts[1]);
         expect(transport.passwordResponses, isEmpty);
-        await checkSavedLimit(choose:false);
+        await checkAppData();
         await logout();
         return;
       }
@@ -304,7 +317,7 @@ void main() {
           'The settled route still shows the login form');
       expect(transport.passwordResponses.where((status) => status == 200),
           hasLength(2));
-      await checkSavedLimit(choose:true);
+      await checkAppData();
       final marker=accounts[1]['themeMessage'];
       if (marker is String) await checkSystemTheme(marker);
     } finally {

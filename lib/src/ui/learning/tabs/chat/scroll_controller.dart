@@ -204,6 +204,22 @@ class ChatScrollController {
     } catch (_) {}
   }
 
+  /// A detached list can be treated as being at the bottom for auto-scroll,
+  /// but cannot establish that a student actually saw the latest message.
+  bool showsLatest(String id) {
+    if (scroll.positions.length != 1 ||
+        !scroll.position.hasContentDimensions ||
+        !atBottom()) return false;
+    final row = messageKeys[id]?.currentContext?.findRenderObject()?.parent;
+    if (row is! RenderBox || !row.attached || !row.hasSize) return false;
+    final viewport = RenderAbstractViewport.maybeOf(row);
+    if (viewport is! RenderBox) return false;
+    final box = viewport as RenderBox;
+    if (!box.hasSize || box.size.isEmpty || row.size.isEmpty) return false;
+    final top = row.localToGlobal(Offset.zero, ancestor: box).dy;
+    return top.isFinite && top < box.size.height && top + row.size.height > 0;
+  }
+
   bool atBottom() {
     if (!scroll.hasClients) return true;
     return (scroll.position.pixels <=

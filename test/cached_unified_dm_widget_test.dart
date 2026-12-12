@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/session_capabilities.dart';
+import 'package:student_platform/src/ui/chats/core/cached_chat_composer.dart';
 import 'package:student_platform/src/ui/chats/core/chat_messages_load_state.dart';
 import 'package:student_platform/src/ui/chats/core/dm_chat_service.dart';
 import 'package:student_platform/src/ui/chats/core/unified_chat_screen.dart';
@@ -34,8 +35,17 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: UnifiedChatScreen(service: service, title: 'Чат')));
     await tester.pump();
     expect(find.text('Сохранённый текст'), findsOneWidget);
-    expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
-    expect(find.byTooltip('Отправить'), findsNothing);
+    // Offline uses the same visible footer with a non-interactive preview.
+    final preview = find.byType(CachedChatComposer);
+    expect(preview, findsOneWidget);
+    expect(find.byType(EditableText), findsNothing);
+    expect(find.text('сохранённый черновик'), findsNothing);
+    final send = find.descendant(
+        of: preview,
+        matching: find.byWidgetPredicate((widget) =>
+            widget is IconButton && widget.tooltip == 'Отправить'));
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
+    expect(send.hitTestable(), findsNothing);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('global_draft_texts'), savedText);
     expect(prefs.getString('global_draft_files'), savedFiles);

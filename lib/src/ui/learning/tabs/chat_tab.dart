@@ -217,6 +217,7 @@ class _ChatTabState extends State<ChatTab>
   bool _loadingOlderMessages = false;
   bool _hasMoreOlderMessages = true;
   String? _trackedChatId;
+  VoidCallback? _leaveActiveChat;
   Widget _reentryGate(TeamState state, Widget child) {
     final cachedImage = state.chatHasSnapshot && state.chat.any((message) =>
         (message.attachments ?? const <ChatFile>[])
@@ -747,6 +748,7 @@ class _ChatTabState extends State<ChatTab>
       if (_serverUnavailable) _pauseSendAccess();
     }
     if (!wasCurrent && _chatRouteCurrent) {
+      if (widget.isActive) _scheduleSeenCheck();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _recheckAfterReconnect();
       });
@@ -764,6 +766,9 @@ class _ChatTabState extends State<ChatTab>
   void _onConnectionChanged() {
     if (!mounted) return;
     final reachable = _connection?.value;
+    if (_serverUnavailable && reachable == true && _chatRouteCurrent && widget.isActive) {
+      _scheduleSeenCheck();
+    }
     if (reachable != null) _serverUnavailable = !reachable;
     if (_serverUnavailable) _pauseSendAccess();
     if (reachable == true) _draftWriter?.resumePersistence();
@@ -811,7 +816,7 @@ class _ChatTabState extends State<ChatTab>
       unawaited(ChatActionCardsCache.instance.unbindRealtime(boundCardsChat));
       _boundActionCardsChatId = null;
     }
-    ActiveChatTracker.instance.leave(_trackedChatId);
+    _leaveActiveChat?.call();
     // ➜ NEW: финальная подстраховка
     try {
       final list = context.read<TeamCubit>().state.chat;
@@ -1328,11 +1333,12 @@ class _ChatTabState extends State<ChatTab>
   }
 
   Future<void> _markLastSeenIfNeeded() async {
-    if (!mounted) return;
-    if (!_chatScroll.atBottom()) return;
+    if (!mounted || !widget.isActive || !_chatRouteCurrent || _serverUnavailable ||
+        _draftSeed?.matchesCurrentIdentity == false) return;
     final list = context.read<TeamCubit>().state.chat;
     if (list.isEmpty) return;
     final last = list.last;
+    if (_lastRenderedLastId != last.id || !_chatScroll.showsLatest(last.id)) return;
     await _markReadSafely(last.id);
   }
 
@@ -1483,7 +1489,8 @@ class _ChatTabState extends State<ChatTab>
     if (!mounted || _currentChatId != teamId) return;
     if (chatId.isNotEmpty) {
       _trackedChatId = chatId;
-      ActiveChatTracker.instance.enter(chatId, teamId: teamId, isCurrentRoute: () =>
+      _leaveActiveChat?.call();
+      _leaveActiveChat = ActiveChatTracker.instance.enter(chatId, teamId: teamId, isCurrentRoute: () =>
           mounted && widget.isActive && route?.isCurrent == true &&
           owner != null && Supabase.instance.client.auth.currentUser?.id == owner);
     }
@@ -2823,6 +2830,7 @@ class _ChatTabState extends State<ChatTab>
   Widget _buildUnavailableComposer() {
     if (widget.readOnly) {
       return ChatComposerGate.placeholder(
+        previewText: 'Только чтение',
         status: _serverUnavailable
             ? ChatComposerGate.offlineReadOnlyStatus
             : 'Только чтение. Семестр завершён.',
@@ -2835,6 +2843,7 @@ class _ChatTabState extends State<ChatTab>
     }
     if (_sendAccess == TeamChatSendAccess.readOnly) {
       return ChatComposerGate.placeholder(
+        previewText: 'Только чтение',
         status: _serverUnavailable
             ? ChatComposerGate.offlineReadOnlyStatus
             : 'Только чтение. Отправка недоступна.',

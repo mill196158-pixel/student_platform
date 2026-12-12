@@ -664,6 +664,7 @@ void main() {
                   .evaluate()
                   .isNotEmpty,
           'Archive lookup excludes an otherwise eligible member');
+      expect(find.text('Только чтение'), findsOneWidget);
       expect(emptyEditor, findsNothing);
       await back();
       await wait(() => catalog.hitTestable().evaluate().isNotEmpty,
@@ -675,10 +676,11 @@ void main() {
           () =>
               isCurrent(emptyTeam) &&
               find
-                  .text('Только чтение. Семестр завершён.')
+                  .byTooltip('Только чтение. Семестр завершён.')
                   .evaluate()
                   .isNotEmpty,
           'Completed-semester route remains read-only');
+      expect(find.text('Только чтение'), findsOneWidget);
       expect(emptyEditor, findsNothing);
       print(
           'PASS iPhone follow-up: empty active and archived teams honor both exact send and semester route access');
@@ -764,6 +766,7 @@ void main() {
       await t.pump(const Duration(milliseconds: 500));
       expect(composer, findsNothing);
       expect(find.byTooltip('Только чтение. Отправка недоступна.'), findsOneWidget);
+      expect(find.text('Только чтение'), findsOneWidget);
       await wait(
           () => find.text('Расчёт моста: проект 036').evaluate().isNotEmpty,
           'History remains available for reading');

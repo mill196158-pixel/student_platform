@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -97,6 +98,7 @@ void main() {
             read: true),
       ];
       final calls = <String>[];
+      Completer<void>? slowRead;
       const channel = MethodChannel('com.llfbandit.app_links/events');
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -123,6 +125,7 @@ void main() {
               case 'mark_notification_read':
                 final id = jsonDecode(request.body)['p_notification_id'];
                 expect(id, '2');
+                await slowRead?.future;
               default:
                 fail('Unexpected API call: $rpc');
             }
@@ -168,6 +171,27 @@ void main() {
         // A single assignment opens directly and marks only its own record.
         final assignment = find.text('Сопротивление материалов');
         await tester.ensureVisible(assignment);
+        if (width == 390) {
+          slowRead = Completer<void>();
+          await tester.tap(assignment);
+          await tester.pump();
+          await tester.tap(assignment);
+          await tester.pump();
+          final nav = tester.state<NavigatorState>(find.byType(Navigator));
+          nav.pop();
+          unawaited(nav.push<void>(MaterialPageRoute(
+              builder: (_) => const Scaffold(body: Text('Другой экран')))));
+          await tester.pump();
+          slowRead.complete();
+          await tester.pumpAndSettle();
+          expect(find.text('Другой экран'), findsOneWidget);
+          expect(calls.where((c) => c == 'mark_notification_read'), hasLength(1));
+          nav.pop();
+          await tester.pumpAndSettle();
+          await tester.tap(openSheet);
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(assignment);
+        }
         await tester.tap(assignment);
         await tester.pumpAndSettle();
         expect(calls, contains('mark_notification_read'));

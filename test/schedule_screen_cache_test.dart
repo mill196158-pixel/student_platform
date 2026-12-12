@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:student_platform/src/config/supabase_config.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
+import 'package:student_platform/src/ui/schedule/lesson_details_screen.dart';
 import 'package:student_platform/src/ui/schedule/models/lesson.dart';
 import 'package:student_platform/src/ui/schedule/models/schedule_group_action_event.dart';
 import 'package:student_platform/src/ui/schedule/schedule_month_cache.dart';
@@ -56,6 +57,77 @@ Lesson lesson(String id, DateTime date, String title) => Lesson(
   end: const TimeOfDay(hour: 10, minute: 30), subjectRaw: title);
 
 void main() {
+  for (final action in ['renamed', 'removed', 'offline', 'account changed', 'tab removed']) {
+    testWidgets('open cached lesson while the same month refreshes: $action',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      var session = fakeSession('timetable-before');
+      final events = StreamController<AuthState>.broadcast(sync: true);
+      final scope = AuthSessionScope(
+          currentSession: () => session, authEvents: events.stream);
+      events.add(AuthState(AuthChangeEvent.initialSession, session));
+      final repo = _Repository();
+      final date = DateTime(2026, 12, 28);
+      final cache = ScheduleMonthCache(scope, SupabaseConfig.url);
+      final attempt = cache.begin(date)!;
+      expect(await cache.write(attempt, [lesson('first', date, 'Исходная пара')]),
+          isTrue);
+      cache.finishForeground(attempt);
+      final showSchedule = ValueNotifier(true);
+      addTearDown(showSchedule.dispose);
+      await tester.pumpWidget(MaterialApp(
+        home: ValueListenableBuilder<bool>(
+          valueListenable: showSchedule,
+          builder: (_, visible, child) => visible ? child! : const SizedBox(),
+          child: AuthSessionScopeHost(
+            createScope: () => scope,
+            child: ScheduleScreen(
+              repository: repo,
+              subscribeRealtime: false,
+              now: () => date,
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(repo.calls, hasLength(1));
+      await tester.tap(find.text('Исходная пара'));
+      await tester.pumpAndSettle();
+      expect(find.byType(LessonDetailsScreen), findsOneWidget);
+      if (action == 'tab removed') {
+        showSchedule.value = false;
+        await tester.pump();
+        repo.calls.single.complete([lesson('first', date, 'Запоздавшая пара')]);
+      } else if (action == 'account changed') {
+        session = fakeSession('timetable-after');
+        events.add(AuthState(AuthChangeEvent.signedIn, session));
+        await tester.pump();
+        repo.calls.last.complete([lesson('first', date, 'Пара другого студента')]);
+        repo.calls.first.complete([lesson('first', date, 'Запоздавшая пара')]);
+      } else if (action == 'offline') {
+        repo.calls.single.completeError(StateError('offline'));
+      } else {
+        repo.calls.single.complete([
+          lesson('different', date, 'Другая пара'),
+          if (action == 'renamed') lesson('first', date, 'Новое название'),
+        ]);
+      }
+      await tester.pumpAndSettle();
+      final details = find.byType(LessonDetailsScreen);
+      if (action == 'offline' || action == 'renamed') {
+        final current = tester.widget<LessonDetailsScreen>(details).lesson;
+        expect(current.id, 'first');
+        expect(current.subject,
+            action == 'offline' ? 'Исходная пара' : 'Новое название');
+      } else {
+        expect(details, findsNothing);
+        expect(find.text('Занятие больше недоступно'), findsOneWidget);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await events.close();
+    });
+  }
+
   testWidgets('stalled preference lookup does not prevent live schedule', (tester) async {
     final session = fakeSession('schedule-prefs-screen');
     final events = StreamController<AuthState>.broadcast(sync: true);

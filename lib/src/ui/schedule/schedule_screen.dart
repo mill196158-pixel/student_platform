@@ -444,6 +444,15 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     _foregroundAttempts.clear();
   }
   List<Lesson> _all = [];
+  // The detail route can outlive this tab. Notify outside the parent's build
+  // and close the stream on disposal so the route drops obsolete content.
+  final _lessonChanges = StreamController<void>.broadcast();
+
+  void _replaceLessons(List<Lesson> lessons) {
+    _all = lessons;
+    _lessonChanges.add(null);
+  }
+
   List<ScheduleAssignment> _assignments = [];
   List<ScheduleGroupActionEvent> _groupActions = [];
   RealtimeChannel? _channel;
@@ -535,7 +544,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     if (!changed) return;
     _loadRevision++;
     _releaseForeground();
-    _all = [];
+    _replaceLessons([]);
     _assignments = [];
     _groupActions = [];
     _loading = true;
@@ -565,7 +574,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     _loadRevision++;
     _releaseForeground();
     setState(() {
-      _all = [];
+      _replaceLessons([]);
       _assignments = [];
       _groupActions = [];
       _loading = true;
@@ -584,6 +593,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     _stopRealtime();
     _liveTick?.cancel();
     _weekScrollController.dispose();
+    unawaited(_lessonChanges.close());
     super.dispose();
   }
 
@@ -623,7 +633,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     if (!current()) return;
     if (cached != null) {
       setState(() {
-        _all = cached;
+        _replaceLessons(cached);
         _assignments = [];
         _groupActions = [];
         _lessonsUnavailable = false;
@@ -641,7 +651,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     if (!current()) return;
     final lessons = data[0] as List<Lesson>?;
     setState(() {
-      _all = lessons ?? cached ?? [];
+      _replaceLessons(lessons ?? cached ?? []);
       _lessonsUnavailable = lessons == null && cached == null;
       _showingCachedSchedule = lessons == null && cached != null;
       _assignments = data[1] as List<ScheduleAssignment>;
@@ -705,7 +715,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     }
     if (cached.length == anchors.length) {
       setState(() {
-        _all = cached.values.expand((value) => value).toList();
+        _replaceLessons(cached.values.expand((value) => value).toList());
         _assignments = [];
         _groupActions = [];
         _lessonsUnavailable = false;
@@ -749,7 +759,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
     if (!current()) return;
     setState(() {
-      _all = lessonsById.values.toList();
+      _replaceLessons(lessonsById.values.toList());
       _lessonsUnavailable = lessonsUnavailable;
       _showingCachedSchedule = showingCachedSchedule;
       _assignments = assignmentsById.values.toList();
@@ -791,7 +801,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         }
       }
       setState(() {
-        _all = seen.values.toList();
+        _replaceLessons(seen.values.toList());
         _assignments = [];
         _groupActions = [];
         _lessonsUnavailable = pages.any((page) => page == null);
@@ -802,7 +812,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
     } catch (_) {
       if (!mounted || revision != _loadRevision) return;
       setState(() {
-        _all = [];
+        _replaceLessons([]);
         _assignments = [];
         _groupActions = [];
         _lessonsUnavailable = true;
@@ -863,6 +873,38 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
 
   List<DateTime> get _weekDays =>
       List.generate(7, (i) => _selectedWeekStart.add(Duration(days: i)));
+
+  void _openLesson(Lesson selected) {
+    final scope = _sessionScope;
+    final generation = scope?.generation;
+    final owner = scope?.capture()?.userId;
+    if (widget.cachedReader != null || (scope != null && owner == null)) return;
+    Navigator.of(context).push<void>(MaterialPageRoute(
+      builder: (_) => StreamBuilder<void>(
+        stream: _lessonChanges.stream,
+        builder: (context, _) {
+          // A cached card can be tapped before the month refresh completes.
+          // Follow that lesson only, even if its time or title changes.
+          final sameSession = mounted &&
+              widget.cachedReader == null &&
+              identical(_sessionScope, scope) &&
+              scope?.generation == generation &&
+              scope?.capture()?.userId == owner;
+          final lesson = sameSession
+              ? _all.where((row) => identical(row, selected) ||
+                  (selected.id.isNotEmpty && row.id == selected.id)).firstOrNull
+              : null;
+          if (lesson == null) {
+            return Scaffold(
+              appBar: AppBar(title: const Text('Занятие')),
+              body: const Center(child: Text('Занятие больше недоступно')),
+            );
+          }
+          return LessonDetailsScreen(lesson: lesson);
+        },
+      ),
+    ));
+  }
 
   List<Lesson> _lessonsForDay(DateTime day) {
     return _all.where((l) => _isSameDate(l.date, day)).toList()
@@ -1141,13 +1183,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           LessonCard(
             lesson: l,
             status: live[l.id] ?? LessonLiveStatus.none,
-            onTap: widget.cachedReader != null
-                ? null
-                : () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => LessonDetailsScreen(lesson: l),
-                      ),
-                    ),
+            onTap: widget.cachedReader == null ? () => _openLesson(l) : null,
           ),
           const SizedBox(height: 12),
         ],
@@ -1237,13 +1273,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           LessonCard(
             lesson: l,
             status: live[l.id] ?? LessonLiveStatus.none,
-            onTap: widget.cachedReader != null
-                ? null
-                : () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => LessonDetailsScreen(lesson: l),
-                      ),
-                    ),
+            onTap: widget.cachedReader == null ? () => _openLesson(l) : null,
           ),
           const SizedBox(height: 12),
         ],

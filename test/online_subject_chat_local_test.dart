@@ -16,6 +16,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/themes/themes.dart';
 import 'package:student_platform/src/ui/info/info_screen.dart';
+import 'package:student_platform/src/ui/chats/core/chat_message_cache_store.dart';
 import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
 import 'package:student_platform/src/ui/learning/team_details_screen.dart';
 import 'package:student_platform/src/ui/learning/widgets/fullscreen_image.dart';
@@ -30,6 +31,7 @@ class _LocalTransport extends http.BaseClient {
   final received = Completer<void>(), release = Completer<void>();
   bool failOlder = false;
   bool failSource = false;
+  Completer<void>? beforeSourceRead;
   int sourceRequests = 0;
   int olderFailures = 0;
 
@@ -44,6 +46,7 @@ class _LocalTransport extends http.BaseClient {
       sourceRequests++;
       if (failSource)
         throw const SocketException('Offline reading attachment source');
+      await beforeSourceRead?.future.timeout(const Duration(seconds: 15));
     }
     if (request is http.Request &&
         request.url.path.endsWith('/get_chat_messages_page')) {
@@ -309,15 +312,26 @@ void main() {
       print('PASS 036 preview returned to the same Files tab');
 
       Finder source(String name) => find.byTooltip('К сообщению: $name');
+      Future<void> returnAfterFailedLookup() async {
+        final error = find.text('Не удалось загрузить сообщение. Попробуйте ещё раз.');
+        await waitFor(error);
+        // A second failed lookup must not match the first, still visible toast
+        // while the controller is animating to Chat.
+        ScaffoldMessenger.of(tester.element(find.byType(TeamDetailsScreen))).removeCurrentSnackBar();
+        await tester.pump();
+        expect(error, findsNothing);
+        final files = find.text('Файлы').first.hitTestable();
+        await waitFor(files);
+        await tester.tap(files);
+        await waitFor(find.byWidgetPredicate((w) => w is FilesTab && w.isActive));
+      }
       expect(source('Unattached.dwg'), findsNothing);
       await waitFor(source('Plan.dwg'));
       transport.failSource = true;
       await tester.tap(source('Plan.dwg'));
-      await waitFor(
-          find.text('Не удалось загрузить сообщение. Попробуйте ещё раз.'));
+      await returnAfterFailedLookup();
       expect(find.text('Сообщение не найдено или недоступно.'), findsNothing);
       transport.failSource = false;
-      await tester.tap(find.text('Файлы').first);
       await waitFor(source('Plan.dwg'));
       print(
           'PASS 039 connection failure was distinguished from a removed attachment source');
@@ -343,23 +357,72 @@ void main() {
           'PASS 032 selected visible original outside first 100, ${clock.elapsedMilliseconds} ms');
       await tester.tap(find.text('Файлы').first);
       await waitFor(source('Removed.dwg'));
-      await tester.runAsync(() => client
-          .from('messages')
-          .delete()
-          .eq('id', ids['unavailable'] as String)
-          .eq('chat_id', ids['chat'] as String));
-      final deleted = await tester.runAsync(() => client
-          .from('messages')
-          .select('id')
-          .eq('id', ids['unavailable'] as String)
-          .maybeSingle());
-      expect(deleted, isNull);
+      final chat = ids['chat'] as String;
+      final unavailable = ids['unavailable'] as String;
+      final originalIds = active.state.chat.map((row) => row.id).toSet();
+      expect(originalIds, contains(unavailable));
+
+      // The older page is outside the normal 120-message tail. Also reproduce
+      // a previous launch whose saved tail still included both drawings.
+      final previous = active.state.chat.take(100).toList();
+      final previousIds = previous.map((row) => row.id).toSet();
+      expect(previousIds, containsAll([unavailable, sourceRow.id]));
+      await ChatMessageCacheStore.replace(chatId: chat, messages: previous);
+      final prefs = await SharedPreferences.getInstance();
+      final legacyKey = 'team_chat_snapshot_v1_${active.state.team.id}';
+      await prefs.setString(legacyKey, jsonEncode(previous));
+      transport.failSource = true;
       await tester.tap(source('Removed.dwg'));
+      await returnAfterFailedLookup();
+      expect(active.state.chat.map((row) => row.id).toSet(), originalIds);
+      expect(ChatMessageCacheStore.peek(chat).messages.map((row) => row.id),
+          contains(unavailable));
+      transport.failSource = false;
+      await waitFor(source('Removed.dwg'));
+      await tester.ensureVisible(source('Removed.dwg'));
+      await waitFor(source('Removed.dwg').hitTestable());
+      // Race the real deletion against an already initiated lookup. Otherwise
+      // a fast Files realtime update can remove the button before the tap.
+      final paused = transport.beforeSourceRead = Completer<void>();
+      final beforeDelete = transport.sourceRequests;
+      try {
+        await tester.tap(source('Removed.dwg'));
+        for (var n = 0; n < 100 && transport.sourceRequests == beforeDelete; n++) {
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        expect(transport.sourceRequests, greaterThan(beforeDelete));
+        await tester.runAsync(() => client
+            .from('messages')
+            .delete()
+            .eq('id', unavailable)
+            .eq('chat_id', chat));
+        final deleted = await tester.runAsync(() => client
+            .from('messages')
+            .select('id')
+            .eq('id', unavailable)
+            .maybeSingle());
+        expect(deleted, isNull);
+      } finally {
+        transport.beforeSourceRead = null;
+        paused.complete();
+      }
       await waitFor(find.text('Сообщение не найдено или недоступно.'));
       expect(find.byType(TeamDetailsScreen), findsOneWidget);
       expect(find.text('Removed source ${ids['chat']}').hitTestable(),
           findsNothing);
-      print('PASS 039 deleted target unavailable in the original chat');
+      expect(active.state.chat.map((row) => row.id).toSet(),
+          originalIds.difference({unavailable}));
+      expect(ChatMessageCacheStore.peek(chat).messages.map((row) => row.id),
+          isNot(contains(unavailable)));
+      await ChatMessageCacheStore.clearUser(client.auth.currentUser!.id);
+      final saved = await ChatMessageCacheStore.read(chat);
+      expect(saved.messages.map((row) => row.id).toSet(),
+          previousIds.difference({unavailable}));
+      final legacy = jsonDecode(prefs.getString(legacyKey)!) as List;
+      expect(legacy.map((row) => row['id']).toSet(),
+          previousIds.difference({unavailable}));
+      print('PASS 039 offline retained the page, confirmed deletion removed '
+          'only the missing source from chat, memory and both saved snapshots');
       await tester.tap(find.text('Файлы').first);
       await waitFor(source('Plan.dwg'));
       final ack =
@@ -397,6 +460,9 @@ void main() {
         }
       });
       expect(denial, ('P0001', 'forbidden'));
+      expect(active.state.chat.map((row) => row.id),
+          isNot(contains(sourceRow.id)));
+      expect(find.byKey(ValueKey('message-${sourceRow.id}')), findsNothing);
       print(
           'PASS 032/039 stale file click after membership removal received denial from current-user history RPC');
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -8,8 +9,10 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:student_platform/src/core/app_connection_status.dart';
+import 'package:student_platform/src/ui/notifications/notification_settings_screen.dart';
 import 'package:student_platform/src/ui/profile/edit_profile_screen.dart';
 import 'package:student_platform/src/ui/profile/profile_screen.dart';
+import 'package:student_ui/student_ui.dart' show StudentProfileScreenPreview;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'home_progressive_loading_test.dart' show signIn;
@@ -17,6 +20,7 @@ import 'home_progressive_loading_test.dart' show signIn;
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   var pointsCalls = 0;
+  final counterResponses = <String, Object?>{};
   final profileWrites = <String>[];
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({
@@ -33,6 +37,13 @@ void main() {
             request.url.path.contains('/storage/v1/')) {
           profileWrites.add('${request.method} ${request.url.path}');
         }
+        final rpc = request.url.pathSegments.last;
+        if (counterResponses.containsKey(rpc)) {
+          final result = await counterResponses[rpc];
+          return http.Response(jsonEncode(result ?? {'message': 'offline'}),
+              result == null ? 503 : 200,
+              request: request, headers: {'content-type': 'application/json'});
+        }
         if (request.url.path.endsWith('get_my_points_summary')) {
           pointsCalls++;
           return http.Response(
@@ -47,6 +58,38 @@ void main() {
     await signIn(Supabase.instance.client, 'owner');
   });
   tearDownAll(() => Supabase.instance.dispose());
+
+  testWidgets('device permission refreshes on resume despite a slow initial query',
+      (tester) async {
+    addTearDown(counterResponses.clear);
+    counterResponses['get_my_notification_preferences'] = {'dm_messages': false};
+    final delayed = Completer<AuthorizationStatus>();
+    var calls = 0;
+    await tester.pumpWidget(MaterialApp(home: NotificationSettingsScreen(
+      readAuthorizationStatus: () => ++calls == 1
+          ? delayed.future
+          : Future.value(AuthorizationStatus.authorized),
+    )));
+    await tester.pumpAndSettle();
+    expect(find.text('Личные сообщения'), findsOneWidget);
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('Уведомления включены'), findsOneWidget);
+    delayed.complete(AuthorizationStatus.denied);
+    await tester.pumpAndSettle();
+    expect(find.text('Уведомления включены'), findsOneWidget);
+    expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('profile never flashes or loads deferred points', (tester) async {
     final active = ValueNotifier<bool>(false);
@@ -70,6 +113,62 @@ void main() {
     expect(pointsCalls, 0);
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('partial profile refresh keeps unavailable badges until verified zero',
+      (tester) async {
+    addTearDown(counterResponses.clear);
+    counterResponses['get_profile_counters'] = {'requests_count': 4};
+    counterResponses['unread_total'] = 7;
+    await tester.pumpWidget(const MaterialApp(home: ProfileScreen()));
+    Future<void> checkBadges(int friends, int messages) async {
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      final preview = tester.widget<StudentProfileScreenPreview>(
+          find.byType(StudentProfileScreenPreview));
+      expect(preview.friendsBadge, friends);
+      expect(preview.messagesBadge, messages);
+    }
+
+    await checkBadges(4, 7);
+    final refresh = find.byTooltip('Обновить');
+    counterResponses['get_profile_counters'] = null;
+    counterResponses['unread_total'] = 2;
+    await tester.tap(refresh);
+    await checkBadges(4, 2);
+    counterResponses['get_profile_counters'] = {'requests_count': 0};
+    counterResponses['unread_total'] = null;
+    await tester.tap(refresh);
+    await checkBadges(0, 2);
+    counterResponses['unread_total'] = 0;
+    await tester.tap(refresh);
+    await checkBadges(0, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a delayed unread poll cannot block or overwrite the next owner',
+      (tester) async {
+    addTearDown(counterResponses.clear);
+    final old = Completer<int>();
+    counterResponses['unread_total'] = old.future;
+    await tester.pumpWidget(const MaterialApp(home: ProfileScreen()));
+    await tester.pump();
+    await tester.pump();
+    counterResponses['unread_total'] = 3;
+    await signIn(Supabase.instance.client, 'another-owner');
+    for (var i = 0; i < 4; i++) {
+      await tester.pump();
+    }
+    int badge() => tester.widget<StudentProfileScreenPreview>(
+        find.byType(StudentProfileScreenPreview)).messagesBadge;
+    expect(badge(), 3);
+    old.complete(8);
+    await tester.pump();
+    await tester.pump();
+    expect(badge(), 3);
+    await tester.pumpWidget(const SizedBox());
+    await signIn(Supabase.instance.client, 'owner');
   });
 
   testWidgets('settings stay open but do not write after network loss',

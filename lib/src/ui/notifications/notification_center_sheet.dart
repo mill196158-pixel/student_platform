@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/navigation/root_nav.dart';
 import 'package:student_platform/src/services/push/app_notifications_api.dart';
 import 'package:student_platform/src/services/push/push_navigation.dart';
@@ -15,7 +16,16 @@ Future<void> showNotificationCenterSheet(BuildContext context) {
     isScrollControlled: true,
     showDragHandle: true,
     backgroundColor: Theme.of(context).colorScheme.surface,
-    builder: (_) => const _NotificationCenterBody(),
+    builder: (context) {
+      final scope = AuthSessionScopeHost.maybeOf(context);
+      final owner = scope?.capture();
+      if (scope != null && owner == null) return const SizedBox.shrink();
+      return _NotificationCenterBody(
+        key: ValueKey((scope, owner)),
+        isCurrentSession: () =>
+            scope == null || (owner != null && scope.isCurrent(owner)),
+      );
+    },
   );
 }
 
@@ -91,7 +101,9 @@ class _ThreadSummary {
 }
 
 class _NotificationCenterBody extends StatefulWidget {
-  const _NotificationCenterBody();
+  const _NotificationCenterBody({super.key, required this.isCurrentSession});
+
+  final bool Function() isCurrentSession;
 
   @override
   State<_NotificationCenterBody> createState() =>
@@ -106,10 +118,12 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
   bool _loading = true;
   bool _canMarkAll = false;
   bool _markingAll = false;
+  bool _opening = false;
   int _loadNumber = 0;
   String? _actionError;
   bool get _current =>
-      mounted && _owner == Supabase.instance.client.auth.currentUser?.id;
+      mounted && widget.isCurrentSession() &&
+      _owner == Supabase.instance.client.auth.currentUser?.id;
   Object? _error;
   final Set<_NotifGroup> _expandedGroups = {};
   final Set<String> _expandedThreads = {};
@@ -207,7 +221,10 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
   }
 
   Future<void> _openItem(AppNotificationItem item) async {
-    // Capture root context BEFORE closing the sheet — sheet context dies on pop.
+    if (!_current || _opening) return;
+    final route = ModalRoute.of(context);
+    if (route?.isCurrent != true) return;
+    _opening = true;
     final payload = PushPayload.tryParse({
       'version': item.data['version']?.toString() ?? '1',
       'type': item.eventType,
@@ -222,9 +239,10 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
       } catch (_) {}
     }
 
-    if (mounted) {
-      Navigator.of(context).pop();
-    }
+    // A slow receipt must never pop the screen opened after dismissal.
+    _opening = false;
+    if (!_current || route?.isCurrent != true) return;
+    Navigator.of(context).pop();
 
     if (payload == null) return;
     // Force open even if same chat was opened recently.
@@ -424,6 +442,7 @@ class _NotificationCenterBodyState extends State<_NotificationCenterBody> {
           onOpenLatest: () => _openItem(thread.latest),
           onOpenItem: _openItem,
           onHideLatest: () async {
+            if (!_current || _opening) return;
             await _api.hide(thread.latest.id);
             if (mounted) await _load();
           },

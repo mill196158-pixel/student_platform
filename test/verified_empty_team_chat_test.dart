@@ -15,6 +15,13 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'auth_session_scope_test.dart' show fakeSession;
 
 class _Repository implements LearningRepository {
+  var page = Completer<List<Message>>();
+
+  @override
+  Future<List<Message>> loadOlderMessages(String teamId, Message before,
+          {int limit = 50}) =>
+      page.future;
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -205,6 +212,34 @@ void main() {
       isOpenAndEmpty: () => false,
     );
     expect(calls, 0);
+  });
+
+  test('token refresh during paging is retryable, not an empty last page',
+      () async {
+    final repo = _Repository();
+    final cubit = TeamCubit(team, repository: repo, authScope: scope);
+    addTearDown(cubit.close);
+    Message row(String id, int day) => Message(
+          id: id,
+          chatId: 'chat',
+          authorId: 'a',
+          authorLogin: '',
+          authorName: '',
+          text: id,
+          at: DateTime.utc(2026, 1, day),
+        );
+    cubit.emit(cubit.state.copyWith(chat: [row('recent', 3)]));
+    final pending = cubit.loadOlderMessages();
+    current = fakeSession('a', access: 'renewed');
+    events.add(AuthState(AuthChangeEvent.tokenRefreshed, current));
+    repo.page.complete([row('expired-response', 1)]);
+    // Returning [] would make ChatTab permanently disable pagination.
+    await expectLater(pending, throwsStateError);
+    expect(cubit.state.chat.map((m) => m.id), ['recent']);
+    repo.page = Completer<List<Message>>()..complete([row('valid', 2)]);
+    final older = await cubit.loadOlderMessages();
+    expect(older.single.id, 'valid');
+    expect(cubit.state.chat.map((m) => m.id), ['valid', 'recent']);
   });
 
   test('token rotation invalidates old proof, but same cohort may reverify',

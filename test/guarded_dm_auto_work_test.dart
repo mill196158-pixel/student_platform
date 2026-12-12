@@ -5,7 +5,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
+import 'package:student_platform/src/services/push/active_chat_tracker.dart';
 import 'package:student_platform/src/core/online_side_effect_barrier.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/config/supabase_config.dart';
@@ -18,6 +21,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 class _Service implements IChatService {
   final messages = <Message>[];
+  StreamController<ChatMessagesViewState>? updates;
+  final readIds = <String>[];
   final markStarted = Completer<void>(), markRelease = Completer<void>();
   var markCalls = 0;
   @override
@@ -41,13 +46,14 @@ class _Service implements IChatService {
       hasSnapshot: true);
   @override
   Stream<ChatMessagesViewState> watchMessagesState() =>
-      Stream.value(messagesViewState);
+      updates?.stream ?? Stream.value(messagesViewState);
   @override
   Stream<List<Message>> watchMessages() => Stream.value(messages);
   @override
   Future<Map<String, dynamic>> getUnreadMeta() async => {};
   @override
   Future<void> markRead(String id) async {
+    readIds.add(id);
     markCalls++;
     if (!markStarted.isCompleted) markStarted.complete();
     await markRelease.future;
@@ -59,6 +65,101 @@ class _Service implements IChatService {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('DM retries visible reads on profile return and reconnection',
+      (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    SharedPreferences.setMockInitialValues({});
+    await initializeDateFormatting('ru');
+    const links = MethodChannel('com.llfbandit.app_links/events');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(links, (_) async => null);
+    final service = _Service()..markRelease.complete();
+    final changes = StreamController<ChatMessagesViewState>.broadcast();
+    service.updates = changes;
+    await tester.runAsync(() async {
+      await Supabase.initialize(
+          url: SupabaseConfig.url,
+          publishableKey: 'test',
+          httpClient: MockClient((request) async => http.Response('[]', 200,
+              request: request, headers: {'content-type': 'application/json'})),
+          authOptions: const FlutterAuthClientOptions(autoRefreshToken: false));
+      await signInForScopedDraft(Supabase.instance.client);
+    });
+    final navigator = GlobalKey<NavigatorState>();
+    var online = true;
+    final barrier = OnlineSideEffectBarrier(ownerIsCurrent: () => true);
+    await tester.pumpWidget(AuthSessionScopeHost(child: AppConnectionStatusHost(
+      probe: () async => online,
+      child: MaterialApp(
+        navigatorKey: navigator,
+        home: UnifiedChatScreen(
+          service: service,
+          title: 'QA',
+          onlineBarrier: barrier,
+          sessionIsCurrent: () => barrier.isOpen,
+        ),
+      ),
+    )));
+    Future<void> settle() async {
+      for (var pass = 0; pass < 12; pass++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+    }
+
+    Future<void> receive(String id) async {
+      service.messages.add(Message(id: id, chatId: 'chat', authorId: 'other',
+          authorLogin: '', authorName: '', text: id, at: DateTime.utc(2026)));
+      changes.add(ChatMessagesViewState(phase: ChatMessagesLoadPhase.ready,
+          messages: List.of(service.messages), hasSnapshot: true));
+      await settle();
+    }
+
+    try {
+      final tracker = ActiveChatTracker.instance;
+      for (var i = 0; i < 80 && !tracker.isActive('chat'); i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)));
+      }
+      await settle();
+      expect(tracker.isActive('chat'), isTrue);
+      final status = AppConnectionStatusHost.maybeRead(
+          tester.element(find.byType(UnifiedChatScreen)))!;
+      unawaited(navigator.currentState!.push(MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Профиль')))));
+      await settle();
+      expect(tracker.isActive('chat'), isFalse);
+      await receive('behind-profile');
+      expect(service.readIds, isEmpty);
+      navigator.currentState!.pop();
+      await settle();
+      expect(find.text('behind-profile'), findsOneWidget);
+      expect(service.readIds, ['behind-profile']);
+
+      online = false;
+      await status.refresh();
+      await receive('offline');
+      expect(service.readIds, ['behind-profile']);
+      online = true;
+      await status.refresh();
+      await settle();
+      expect(service.readIds, ['behind-profile', 'offline']);
+      online = false;
+      await status.refresh();
+      online = true;
+      await status.refresh();
+      await settle();
+      expect(service.readIds, ['behind-profile', 'offline']);
+    } finally {
+      barrier.close();
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(changes.close());
+      await tester.runAsync(() => Supabase.instance.dispose());
+      messenger.setMockMethodCallHandler(links, null);
+    }
+  });
+
   testWidgets('closing scoped route does not mark messages read on dispose',
       (tester) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);

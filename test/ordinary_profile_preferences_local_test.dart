@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/themes/themes.dart';
 import 'package:student_platform/src/ui/notifications/notification_settings_screen.dart';
@@ -28,6 +29,8 @@ class _LocalHttp extends http.BaseClient {
   int refused = 0;
   int preferenceWrites = 0;
   Future<void> Function()? afterStatusWrite;
+  Future<void> Function()? afterPreferenceRead;
+  Future<void> Function()? afterPreferenceWrite;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -41,6 +44,12 @@ class _LocalHttp extends http.BaseClient {
           headers: {'content-type': 'application/json'}, request: request);
     }
     final response = await _inner.send(request);
+    if (path == 'get_my_notification_preferences') {
+      await afterPreferenceRead?.call();
+    }
+    if (path == 'update_my_notification_preferences') {
+      await afterPreferenceWrite?.call();
+    }
     if (path == 'users' &&
         request.method == 'PATCH' &&
         response.statusCode == 200) {
@@ -89,6 +98,8 @@ void main() {
       final me = Supabase.instance.client;
       final peer = SupabaseClient(_origin, config['key']);
       final fresh = SupabaseClient(_origin, config['key']);
+      var reachable = true;
+      Future<bool> probe() async => reachable;
       final router = GoRouter(routes: [
         GoRoute(
             path: '/',
@@ -102,7 +113,8 @@ void main() {
             builder: (_, state) => const EditProfileScreen()),
         GoRoute(
             path: '/notification-settings',
-            builder: (_, state) => const NotificationSettingsScreen()),
+            builder: (_, state) => AppConnectionStatusHost(
+                probe: probe, child: const NotificationSettingsScreen())),
         GoRoute(path: '/profile', builder: (_, state) => const ProfileScreen()),
       ]);
 
@@ -337,6 +349,49 @@ void main() {
           debugPrint('E2E-095 profile visible in ${elapsed.elapsedMilliseconds} ms');
         }
         debugPrint('PASS E2E-095 two students open their own statuses on successive logins');
+        // Keep the same settings route alive across a real GoTrue sign-in.
+        final started = Completer<void>();
+        final release = Completer<void>();
+        transport.afterPreferenceRead = () {
+          transport.afterPreferenceRead = null;
+          started.complete();
+          return release.future;
+        };
+        router.go('/notification-settings');
+        await until(() => started.isCompleted, 'First read did not start');
+        await me.auth.signOut();
+        await me.auth.signInWithPassword(
+            email: students.last['email'], password: students.last['password']);
+        await tester.pump();
+        release.complete();
+        const preview = 'Текст в уведомлении';
+        await revealSwitch(preview);
+        expect(tester.widget<Switch>(toggle(preview)).value, isTrue,
+            reason: 'Late privacy response from first student must be ignored');
+        expect((await peer.rpc('get_my_notification_preferences'))[
+            'show_message_preview'], isTrue);
+        debugPrint('PASS PROFILE-6 delayed preferences stay with their owner');
+
+        final settings = tester.element(find.byType(NotificationSettingsScreen));
+        final connection = AppConnectionStatusHost.maybeRead(settings)!;
+        transport.afterPreferenceWrite = () async {
+          transport.afterPreferenceWrite = null;
+          reachable = false;
+          await connection.refresh();
+        };
+        await tap(toggle(preview));
+        await until(() => connection.value == false, 'Missing simulated outage');
+        await tester.pump();
+        expect(tester.widget<Switch>(toggle(preview)).onChanged, isNull);
+        expect((await peer.rpc('get_my_notification_preferences'))[
+            'show_message_preview'], isFalse);
+        reachable = true;
+        await connection.refresh();
+        await until(() => tester.widget<Switch>(toggle(preview)).onChanged != null,
+            'Preferences still disabled after reconnect');
+        expect(tester.widget<Switch>(toggle(preview)).value, isFalse,
+            reason: 'Keep the same-owner acknowledged preference after reconnect');
+        debugPrint('PASS PROFILE-7 acknowledged privacy survives reconnect');
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(milliseconds: 350));
         transport.unavailable = '*';

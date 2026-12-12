@@ -14,6 +14,6 @@ class CachedChatComposer extends StatelessWidget {
         status: readOnly
             ? ChatComposerGate.offlineReadOnlyStatus
             : ChatComposerGate.offlineStatus,
-        draftPreview: draftText,
+        previewText: draftText,
       );
 }
