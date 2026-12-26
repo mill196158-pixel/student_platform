@@ -473,6 +473,14 @@ class _ChatTabState extends State<ChatTab>
   bool _commitHydratedPending = false;
   bool _legacyDraftAvailable = false;
   Map<String, dynamic>? _recoveredScopedDraft;
+  // send_chat_message has no server-side idempotency key. An interrupted
+  // request may have committed even when this process never saw a response.
+  ({String clientId, String text, String? replyId})? _pendingTextSend;
+  bool get _matchesPendingText {
+    final attempt = _pendingTextSend;
+    return attempt != null && _att.pending.isEmpty &&
+        attempt.text == _ctrl.text.trim() && attempt.replyId == _replyTo?.id;
+  }
   bool get _draftCanEdit =>
       (_draftOwner?.canRead ?? _draftSeed?.confirm()?.canRead ?? false);
   final _recoveryJournal = DraftRecoveryJournal();
@@ -1402,6 +1410,7 @@ class _ChatTabState extends State<ChatTab>
         'text': _ctrl.text,
         'files': filesData,
         'reply': _replyTo?.toJson(),
+        if (_matchesPendingText) 'pendingTextClientId': _pendingTextSend!.clientId,
         if (_recoveredScopedDraft != null) 'previous': _recoveredScopedDraft,
       };
       if (!_draftReady) {
@@ -1544,6 +1553,12 @@ class _ChatTabState extends State<ChatTab>
         try { _replyTo = Message.fromJson(Map<String, dynamic>.from(reply)); } catch (_) {}
       }
       _ctrl.text = text;
+      final pending = draft['pendingTextClientId'];
+      _pendingTextSend = pending is String &&
+              pending.startsWith(Message.teamSendClientIdPrefix) &&
+              text.trim().isNotEmpty && files.isEmpty
+          ? (clientId: pending, text: text.trim(), replyId: _replyTo?.id)
+          : null;
       _att.pending
         ..clear()
         ..addAll(files.map((file) {
@@ -1887,29 +1902,67 @@ class _ChatTabState extends State<ChatTab>
           context.read<TeamCubit>().state.team.id == teamId;
       if (!sameSend()) return;
 
-      // Принудительно сохраняем черновик перед отправкой
-      _forceSaveDraft();
-
       final replyId = _replyTo?.id;
       final filesToSend = _att.getPendingFiles(); // Копируем список файлов
 
       // Если есть прикрепленные файлы, отправляем их вместе с текстом
       if (filesToSend.isNotEmpty) {
+        _forceSaveDraft();
         final ok = await _sendMessageWithFiles(text, replyId, filesToSend,
             isCurrent: sameSend);
         if (!ok) return; // Ждём загрузку файлов, не чистим поля
       } else {
         // Только текст
+        final priorAttempt = _matchesPendingText ? _pendingTextSend : null;
+        if (_matchesPendingText) {
+          final retry = await showDialog<bool>(
+            context: context,
+            builder: (dialog) => AlertDialog(
+              title: const Text('Сообщение могло уйти'),
+              content: const Text('Отправка прервалась. Проверьте чат, чтобы не отправить сообщение дважды.'),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(dialog, false),
+                    child: const Text('Отмена')),
+                TextButton(onPressed: () => Navigator.pop(dialog, true),
+                    child: const Text('Отправить ещё раз')),
+              ],
+            ),
+          );
+          if (retry != true || !sameSend() || !_canSend || !_matchesPendingText) return;
+        }
         try {
           final id = await context.read<TeamCubit>().sendMessage(
                 'me',
                 text,
                 replyToId: replyId,
+                prepareTextSend: (clientId) async {
+                  _pendingTextSend = (clientId: clientId, text: text, replyId: replyId);
+                  _forceSaveDraft();
+                  final saved = await _draftWriter
+                      ?.settleCurrentWrite(pendingTextClientId: clientId)
+                      .timeout(const Duration(seconds: 2), onTimeout: () => false);
+                  if (!sameSend() || !_canSend) return false;
+                  if (saved != true || !_matchesPendingText) {
+                    ScaffoldMessenger.maybeOf(context)
+                      ?..removeCurrentSnackBar()
+                      ..showSnackBar(const SnackBar(content: Text(
+                          'Сообщение не отправлено. Не удалось сохранить черновик. Попробуйте ещё раз.')));
+                    return false;
+                  }
+                  return true;
+                },
               );
-          if (id == null || id.isEmpty) return;
+          if (id == null || id.isEmpty) {
+            if (sameSend()) {
+              _pendingTextSend = priorAttempt;
+              _forceSaveDraft();
+            }
+            return;
+          }
         } on UnconfirmedMessageSend {
           // The chat retains the text with its own delivery status.
         }
+        _pendingTextSend = null;
       }
       if (!sameSend()) return;
       final cleanup = confirmedForwardCleanup(sentText: composerText,

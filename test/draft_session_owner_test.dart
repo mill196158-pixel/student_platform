@@ -97,10 +97,26 @@ void main() {
     final writer = AccountDraftWriter(store, lease, 'conversation',
         onFailure: () => errors++, onJournalFailure: () => journalErrors++, journal: journal);
     writer.save({'text': 'saved', 'files': [], 'reply': null});
+    expect(await writer.settleCurrentWrite(), isFalse,
+        reason: 'The first rejected write cannot authorize a send');
     await Future<void>.delayed(const Duration(milliseconds: 700));
     expect(platform.attempts, 2);
+    expect(await writer.settleCurrentWrite(), isTrue);
     expect(errors, 0);
     expect((await store.read(SupabaseConfig.url, uid, 'conversation', () => true))?['text'], 'saved');
+    final receipt = AccountDraftWriter(store, lease, 'receipt', journal: journal);
+    final attempt = {'text': 'same', 'files': [], 'reply': null,
+      'pendingTextClientId': 'local_team_send_first'};
+    receipt.stageBeforeHydration(attempt);
+    expect(await receipt.settleCurrentWrite(pendingTextClientId: 'local_team_send_first'), isFalse);
+    receipt.saveAfterHydration(attempt);
+    final superseded = receipt.settleCurrentWrite(pendingTextClientId: 'local_team_send_first');
+    receipt.save({...attempt, 'pendingTextClientId': 'local_team_send_second'});
+    expect(await superseded, isFalse, reason: 'A later revision superseded this attempt');
+    expect(await receipt.settleCurrentWrite(pendingTextClientId: 'local_team_send_second'), isTrue);
+    expect(await receipt.settleCurrentWrite(pendingTextClientId: 'local_team_send_first'), isFalse,
+        reason: 'An identical body is not a receipt for another client ID');
+    receipt.close();
     final slowJournal = _SlowJournal(() async => db);
     final slowWriter = AccountDraftWriter(store, lease, 'slow-conversation', journal: slowJournal);
     await client.auth.signOut(scope: SignOutScope.local);

@@ -222,7 +222,7 @@ class ChatMessageCacheStore {
     if (uid == null || chatId.isEmpty) return ChatCacheSnapshot.notFound;
     final prev = peek(chatId, userId: uid);
     final incoming = messages.toList();
-    final kept = _withoutConfirmedFileLocals(prev.messages, incoming);
+    final kept = _withoutConfirmedLocals(prev.messages, incoming);
     final sorted = _dedupeAndSort([...kept, ...incoming]);
     return replace(
       chatId: chatId,
@@ -252,21 +252,11 @@ class ChatMessageCacheStore {
   }) async {
     final uid = _resolveUserId(userId);
     if (uid == null || chatId.isEmpty) return ChatCacheSnapshot.notFound;
-    final current = List<Message>.from(peek(chatId, userId: uid).messages);
-    final eligible = clientId == null || clientId.isEmpty
-        ? _withoutConfirmedFileLocals(current, [serverMessage])
-        : List<Message>.from(current);
-    current
-      ..clear()
-      ..addAll(eligible);
-    current.removeWhere((message) {
-      if (!message.isLocal) return false;
-      if (clientId != null && clientId.isNotEmpty) {
-        return message.clientId == clientId || message.id == clientId;
-      }
-      return _attachmentsFingerprint(message).isEmpty &&
-          _isLikelySameLocalMessage(message, serverMessage);
-    });
+    final previous = peek(chatId, userId: uid).messages;
+    final current = clientId == null || clientId.isEmpty
+        ? _withoutConfirmedLocals(previous, [serverMessage])
+        : previous.where((m) => !m.isLocal ||
+            (m.clientId != clientId && m.id != clientId)).toList();
     current.add(
         serverMessage.copyWith(deliveryStatus: MessageDeliveryStatus.sent));
     return replace(
@@ -331,7 +321,7 @@ class ChatMessageCacheStore {
     required List<Message> serverPage,
     required int pageLimit,
   }) {
-    final locals = _withoutConfirmedFileLocals(existing, serverPage)
+    final locals = _withoutConfirmedLocals(existing, serverPage)
         .where((m) => m.isLocal)
         .toList();
     if (serverPage.isEmpty) {
@@ -436,21 +426,37 @@ class ChatMessageCacheStore {
     debugUserIdOverride = null;
   }
 
+  /// Transfer ownership of a composer attachment only after the retry key
+  /// and the exact payload have reached the local store.
+  static Future<void> persistPendingSend(
+      String userId, String chatId, String clientId) async {
+    final snap = peek(chatId, userId: userId);
+    if (!snap.messages.any((m) => m.clientId == clientId && m.isSending &&
+        m.authorId == userId && m.outboundFileIds.isNotEmpty)) {
+      throw StateError('Missing pending attachment');
+    }
+    await _persist(userId, chatId, snap, requiredWrite: true);
+  }
+
   static Future<void> _persist(
     String userId,
     String chatId,
-    ChatCacheSnapshot snap,
-  ) async {
+    ChatCacheSnapshot snap, {
+    bool requiredWrite = false,
+  }) async {
     await _serializePersistence(_prefsKey(userId, chatId), () async {
       try {
         final prefs =
             _prefsOverride ?? _prefs ?? await SharedPreferences.getInstance();
         _prefs ??= prefs;
-        await prefs.setString(
+        final saved = await prefs.setString(
           _prefsKey(userId, chatId),
           jsonEncode(_toEnvelope(userId, chatId, snap)),
         );
-      } catch (_) {}
+        if (requiredWrite && !saved) throw StateError('Pending send not saved');
+      } catch (_) {
+        if (requiredWrite) rethrow;
+      }
     });
   }
 
@@ -511,7 +517,16 @@ class ChatMessageCacheStore {
       if (message.id.isEmpty || message.chatId != expectedChatId) {
         return ChatCacheSnapshot.notFound;
       }
-      messages.add(message);
+      // A previous process cannot finish its request. Only local DM sends
+      // with the original idempotency key can be retried here. Never auto-send.
+      final interruptedDm = message.isSending &&
+          message.authorId == expectedUserId &&
+          message.clientId == message.id &&
+          message.id.startsWith('local_') &&
+          !message.requiresExplicitAcknowledgement;
+      messages.add(interruptedDm
+          ? message.copyWith(deliveryStatus: MessageDeliveryStatus.failed)
+          : message);
     }
     final sorted = _dedupeAndSort(messages);
     return ChatCacheSnapshot(
@@ -544,17 +559,8 @@ class ChatMessageCacheStore {
     final byId = <String, Message>{};
     for (final message in messages) {
       if (message.id.isEmpty) continue;
-      if (!message.isLocal && _attachmentsFingerprint(message).isEmpty) {
-        String? localDuplicateId;
-        for (final entry in byId.entries) {
-          if (_attachmentsFingerprint(entry.value).isEmpty &&
-              _isLikelySameLocalMessage(entry.value, message)) {
-            localDuplicateId = entry.key;
-            break;
-          }
-        }
-        if (localDuplicateId != null) byId.remove(localDuplicateId);
-      }
+      // A snapshot does not tell us which server ids are new. Only compare
+      // distinct ids at the incoming-page or acknowledgement boundary.
       final previous = byId[message.id];
       byId[message.id] =
           previous == null ? message : _mergeSameMessage(previous, message);
@@ -568,24 +574,21 @@ class ChatMessageCacheStore {
     return list;
   }
 
-  // Infer a file acknowledgement only once, when its server identity first
-  // appears, and only if neither side of the match is ambiguous.
-  static List<Message> _withoutConfirmedFileLocals(
+  // An UPDATE to an old message is not an echo of a new attempt with
+  // identical text. Only infer a fresh, unambiguous match on both sides.
+  static List<Message> _withoutConfirmedLocals(
     List<Message> existing,
     List<Message> incoming,
   ) {
     final oldServers = existing.where((m) => !m.isLocal).toList();
-    final locals = existing
-        .where((m) => m.isLocal && _attachmentsFingerprint(m).isNotEmpty)
-        .toList();
+    final locals = existing.where((m) => m.isLocal &&
+        !m.requiresExplicitAcknowledgement).toList();
     if (locals.isEmpty) return List<Message>.from(existing);
     final freshServers = incoming.where((server) {
-      if (server.id.isEmpty ||
-          server.isLocal ||
-          _attachmentsFingerprint(server).isEmpty) return false;
-      return !oldServers.any((old) =>
-          old.id == server.id &&
-          _attachmentsFingerprint(old) == _attachmentsFingerprint(server));
+      if (server.id.isEmpty || server.isLocal) return false;
+      final files = _attachmentsFingerprint(server);
+      return !oldServers.any((old) => old.id == server.id &&
+          (files.isEmpty || _attachmentsFingerprint(old) == files));
     }).toList();
     final removed = <String>{};
     for (final server in freshServers) {

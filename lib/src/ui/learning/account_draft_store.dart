@@ -123,6 +123,9 @@ class AccountDraftWriter {
   Map<String, dynamic>? _pending;
   int _revision = 0;
   bool _writing = false;
+  Future<void>? _activeWrite;
+  int? _savedRevision;
+  String? _savedTextClientId;
   bool _closed = false;
   int _attempt = 0;
   bool _journaling = false;
@@ -168,6 +171,18 @@ class AccountDraftWriter {
   }
 
   void resumePersistence() => _changed();
+
+  /// A completed Future alone is not a receipt. A rejected write, staged
+  /// pre-hydration snapshot or superseding edit cannot authorize a send.
+  Future<bool> settleCurrentWrite({String? pendingTextClientId}) async {
+    final revision = _revision;
+    while (_writing && revision == _revision) {
+      await _activeWrite;
+    }
+    return !_closed && !_preHydration && _canPersist && owner.canSave &&
+        _pending == null && revision == _revision && revision == _savedRevision &&
+        (pendingTextClientId == null || pendingTextClientId == _savedTextClientId);
+  }
 
   void _changed() {
     if (!_canPersist) {
@@ -226,10 +241,13 @@ class AccountDraftWriter {
     _attempt++;
     _writing = true;
     var savedSuccessfully = false;
-    store.write(owner.project, owner.userId, conversation, snapshot,
+    _activeWrite = store.write(owner.project, owner.userId, conversation, snapshot,
         () => _canPersist && owner.canSave).then((saved) {
       savedSuccessfully = saved;
       if (saved) {
+        _savedRevision = revision;
+        final clientId = snapshot['pendingTextClientId'];
+        _savedTextClientId = clientId is String ? clientId : null;
         if (revision == _revision) _pending = null;
         if (_journalInFlightRevision == revision || _journalOperations.containsKey(revision)) {
           _canonicalConfirmations.add(revision);

@@ -920,6 +920,7 @@ class TeamCubit extends Cubit<TeamState> {
     MessageType type = MessageType.text,
     String? assignmentId,
     String? fileId,
+    Future<bool> Function(String clientId)? prepareTextSend,
   }) async {
     final t = text.trim();
     if (t.isEmpty && imagePath == null && type == MessageType.text) return null;
@@ -946,6 +947,10 @@ class TeamCubit extends Cubit<TeamState> {
     // оптимистично
     final clientId = '${Message.teamSendClientIdPrefix}'
         '${DateTime.now().microsecondsSinceEpoch}_${Random().nextInt(999)}';
+    if (prepareTextSend != null &&
+        (!await prepareTextSend(clientId) || !canUpdate() || !ownsSend())) {
+      return null;
+    }
     final targetChatId = _mainChatId;
     final local = Message(
       id: clientId,

@@ -27,6 +27,14 @@ const _origin = 'http://127.0.0.1:55321';
 
 class _LocalSockets extends HttpOverrides {}
 
+class _HeldReceipt {
+  _HeldReceipt({this.drop = false});
+  final bool drop;
+  final committed = Completer<void>();
+  final release = Completer<void>();
+  final dropped = Completer<void>();
+}
+
 class _LocalTransport extends http.BaseClient {
   final inner = IOClient(
       _LocalSockets().createHttpClient(null)..findProxy = (_) => 'DIRECT');
@@ -35,6 +43,8 @@ class _LocalTransport extends http.BaseClient {
   final firstPageReceived = Completer<void>();
   final releasePage = Completer<void>();
   int sends = 0;
+  final clientKeys = <String>[];
+  _HeldReceipt? hold;
   final historyCursors = <String>[];
   bool offlineSend = false;
   bool offlineEdit = false;
@@ -56,13 +66,29 @@ class _LocalTransport extends http.BaseClient {
       if (cursor is String) historyCursors.add(cursor);
     }
     final isSend = request.url.path.endsWith('/rpc/send_dm_message_once');
+    final receipt = isSend ? hold : null;
+    if (isSend && request is http.Request) {
+      clientKeys
+          .add((jsonDecode(request.body) as Map)['p_client_key'] as String);
+    }
     final delay = isSend && ++sends == 1;
     if (isSend && offlineSend) {
-      offlineAttempt.complete();
+      if (!offlineAttempt.isCompleted) offlineAttempt.complete();
       await failOfflineAttempt.future;
       throw const SocketException('Test delivery interrupted');
     }
     final response = await inner.send(request);
+    if (receipt != null && response.statusCode == 200) {
+      final bytes = await response.stream.toBytes();
+      if (!receipt.committed.isCompleted) receipt.committed.complete();
+      await receipt.release.future;
+      if (receipt.drop) {
+        receipt.dropped.complete();
+        throw const SocketException('Lost committed reply');
+      }
+      return http.StreamedResponse(Stream.value(bytes), response.statusCode,
+          headers: response.headers, request: request);
+    }
     if (request.url.path.endsWith('/rpc/get_chat_messages_page') &&
         response.statusCode == 200 &&
         !firstPageReceived.isCompleted) {
@@ -347,6 +373,252 @@ void main() {
           expect(
               (await page()).where((row) => row['text'] == text), hasLength(1));
           return text;
+        }
+
+        if (Platform.environment['STUDENT_DM_SEND'] == '1') {
+          transport.releaseFirst.complete();
+          final own = me.auth.currentUser!.id;
+          DmComposerBar bar() =>
+              tester.widget<DmComposerBar>(find.byType(DmComposerBar));
+          ChatMessageList history() =>
+              tester.widget<ChatMessageList>(find.byType(ChatMessageList));
+          Finder row(String id) =>
+              find.byKey(ValueKey('message-$id'), skipOffstage: false);
+          Finder retry(String id) => find.descendant(
+              of: row(id),
+              matching: find.text('Повторить', skipOffstage: false),
+              skipOffstage: false);
+          Future<void> waitForInput() => until(
+              () =>
+                  !bar().isSending &&
+                  find.byType(SnackBar).evaluate().isEmpty &&
+                  send.hitTestable().evaluate().isNotEmpty,
+              'Composer or send button did not become available');
+          Future<void> tapRetry(String key, {bool twice = false}) async {
+            await until(() => retry(key).evaluate().isNotEmpty,
+                'The unsent row lost its retry button');
+            await tester.ensureVisible(retry(key));
+            await tester.pump();
+            final point = tester.getCenter(retry(key).hitTestable());
+            await tester.tapAt(point);
+            if (twice) await tester.tapAt(point);
+          }
+
+          Future<String> committed(String text, String author,
+              {String? parent}) async {
+            final match = (await page()).singleWhere(
+                (m) => m['text'] == text && m['author_id'] == author);
+            expect(match['reply_to_id'], parent);
+            return match['id'] as String;
+          }
+
+          Future<void> confirmed(String key, String id) async {
+            await until(
+                () =>
+                    row(key).evaluate().isEmpty &&
+                    row(id).evaluate().length == 1 &&
+                    history()
+                        .messages
+                        .any((m) => m.id == id && !m.isLocal && !m.isFailed),
+                'The retry did not settle to one confirmed message');
+          }
+
+          Future<String> beginOffline(String text, {bool twice = false}) async {
+            await waitForInput();
+            transport.offlineAttempt = Completer<void>();
+            transport.failOfflineAttempt = Completer<void>();
+            transport.offlineSend = true;
+            await tester.enterText(field, text);
+            await tester.pump();
+            final count = transport.sends;
+            final point = tester.getCenter(send.hitTestable());
+            await tester.tapAt(point);
+            if (twice) await tester.tapAt(point);
+            await until(
+                () => transport.offlineAttempt.isCompleted, 'No send request');
+            expect(transport.sends, count + 1);
+            expect(bar().controller.text, isEmpty);
+            return transport.clientKeys.last;
+          }
+
+          Future<void> failOffline(String key) async {
+            transport.offlineSend = false;
+            transport.failOfflineAttempt.complete();
+            await until(
+                () => retry(key).evaluate().isNotEmpty, 'Missing failed row');
+            await waitForInput();
+          }
+
+          final q1 = await committed(duringJoin, peerId);
+          final a1 = 'Договорились,\nв 10 у вахты $tag';
+          final a2 = 'Заберу у старосты $tag';
+          await action(q1, duringJoin, 'Ответить');
+          final key1 = await beginOffline(a1, twice: true);
+          await tester.enterText(field, a2);
+          await failOffline(key1);
+          expect((await page()).where((m) => m['author_id'] == own), isEmpty);
+          expect(history().messages.singleWhere((m) => m.id == key1).replyToId,
+              q1);
+          expect(bar().controller.text, a2);
+          debugPrint(
+              'PASS DM-S01 double send before a failed quoted request leaves one retry and the next draft');
+
+          final question = await peerWrites('Где взять пропуск?', 'pass');
+          final q2 = await committed(question, peerId);
+          await action(q2, question, 'Ответить');
+          await closeChat();
+          await open();
+          await until(
+              () =>
+                  bar().controller.text == a2 &&
+                  bar().replyTo?.id == q2 &&
+                  retry(key1).evaluate().isNotEmpty,
+              'Failed send and new quote did not survive reentry');
+          expect(history().messages.singleWhere((m) => m.id == key1).replyToId,
+              q1);
+          debugPrint(
+              'PASS DM-S02 reentry keeps the old failure and the next quote separate');
+
+          final pending = _HeldReceipt(drop: true);
+          transport.hold = pending;
+          await tapRetry(key1, twice: true);
+          await until(() => pending.committed.isCompleted,
+              'Retry never reached the peer');
+          final sent1 = await committed(a1, own, parent: q1);
+          expect(transport.clientKeys, [key1, key1],
+              reason:
+                  'The double tap started multiple concurrent retries of the same row');
+          debugPrint(
+              'PASS DM-S03 two rapid retry taps submit one request with the original key');
+
+          final acknowledgement = 'Увидел, договорились $tag';
+          final replyId = await peer.rpc('send_dm_message_once', params: {
+            'p_chat_id': chat,
+            'p_client_key': 'already-read-$tag',
+            'p_text': acknowledgement,
+            'p_reply_to': sent1
+          }) as String;
+          await until(() => row(replyId).evaluate().isNotEmpty,
+              'The recipient answer did not arrive before the original HTTP response');
+          await confirmed(key1, sent1);
+          transport.hold = null;
+          pending.release.complete();
+          await until(
+              () => pending.dropped.isCompleted, 'HTTP reply was not dropped');
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(find.byType(SnackBar), findsNothing,
+              reason:
+                  'Do not report a failure after the peer has already replied to the delivered message');
+          expect(transport.clientKeys, [key1, key1]);
+          await confirmed(key1, sent1);
+          expect(await committed(a1, own, parent: q1), sent1);
+          expect(
+              await committed(acknowledgement, peerId, parent: sent1), replyId);
+          expect(bar().controller.text, a2);
+          expect(bar().replyTo?.id, q2);
+          debugPrint(
+              'PASS DM-S04 lost HTTP response after a real peer reply retains the original chain');
+
+          await waitForInput();
+          final delayed = _HeldReceipt();
+          transport.hold = delayed;
+          await tester.tap(send.hitTestable());
+          await until(() => delayed.committed.isCompleted,
+              'Second reply was not received');
+          final sent2 = await committed(a2, own, parent: q2);
+          final twin = 'Да, у меня есть $tag';
+          await tester.enterText(field, twin);
+          await closeChat();
+          transport.hold = null;
+          delayed.release.complete();
+          await open();
+          await until(
+              () =>
+                  bar().controller.text == twin &&
+                  bar().replyTo == null &&
+                  row(sent2).evaluate().isNotEmpty,
+              'The late receipt overwrote the next draft');
+          await confirmed(transport.clientKeys.last, sent2);
+          debugPrint(
+              'PASS DM-S05 close before acknowledgement and resume the next unsent phrase');
+
+          final key3 = await beginOffline(twin);
+          await failOffline(key3);
+          expect(await peerWrites('Да, у меня есть', 'same-phrase'), twin);
+          final theirs = await committed(twin, peerId);
+          await until(
+              () =>
+                  row(theirs).evaluate().isNotEmpty &&
+                  retry(key3).evaluate().isNotEmpty,
+              'Identical peer text displaced the failed local message');
+          expect(history().messages.singleWhere((m) => m.id == key3).authorId,
+              own);
+          expect((await page()).where((m) => m['text'] == twin), hasLength(1));
+          debugPrint(
+              'PASS DM-S06 identical peer text does not confirm my undelivered send');
+
+          final last = 'Иду в аудиторию $tag';
+          final key4 = await beginOffline(last);
+          final draft = 'После занятий в кафе? $tag';
+          await tester.enterText(field, draft);
+          await failOffline(key4);
+          // A retry that still cannot reach the server needs visible feedback,
+          // unlike the already delivered message above.
+          transport.offlineAttempt = Completer<void>();
+          transport.failOfflineAttempt = Completer<void>();
+          transport.offlineSend = true;
+          await tapRetry(key4);
+          await until(() => transport.offlineAttempt.isCompleted,
+              'No offline retry attempt');
+          transport.offlineSend = false;
+          transport.failOfflineAttempt.complete();
+          await until(
+              () =>
+                  retry(key4).evaluate().isNotEmpty &&
+                  find
+                      .text(
+                          'Отправка не подтверждена. Проверьте сообщение в чате.')
+                      .evaluate()
+                      .isNotEmpty,
+              'The pending retry lost its delivery warning');
+          expect((await page()).where((m) => m['text'] == last), isEmpty);
+          await waitForInput();
+          final lastReceipt = _HeldReceipt();
+          transport.hold = lastReceipt;
+          await tapRetry(key4);
+          await until(() => lastReceipt.committed.isCompleted,
+              'Newer row did not retry');
+          final lastId = await committed(last, own);
+          expect(transport.clientKeys.last, key4);
+          transport.hold = null;
+          try {
+            await tapRetry(key3);
+            await until(
+                () => history().messages.any(
+                    (m) => m.authorId == own && m.text == twin && !m.isLocal),
+                'An unrelated retry blocked the older message');
+            await confirmed(key3, await committed(twin, own));
+            expect(transport.clientKeys.last, key3);
+            expect(bar().controller.text, draft);
+          } finally {
+            lastReceipt.release.complete();
+          }
+          await confirmed(key4, lastId);
+          await closeChat();
+          await open();
+          await until(
+              () =>
+                  bar().controller.text == draft &&
+                  history().messages.length == 8 &&
+                  history().messages.every((m) => !m.isLocal),
+              'Final draft or reconciled rows were lost');
+          expect((await page()).where((m) => m['text'] == twin), hasLength(2));
+          expect((await page()).where((m) => m['text'] == draft), isEmpty);
+          expect(find.text('Повторить'), findsNothing);
+          expect(tester.takeException(), isNull);
+          debugPrint(
+              'PASS DM-S07 retry two failures in reverse order and keep a separate unsent draft');
+          return;
         }
 
         if (human) {
@@ -924,6 +1196,11 @@ void main() {
         }
         expect(tester.takeException(), isNull);
       } finally {
+        final held = transport.hold;
+        if (held != null && !held.release.isCompleted) held.release.complete();
+        if (!transport.failOfflineAttempt.isCompleted) {
+          transport.failOfflineAttempt.complete();
+        }
         if (!allowRealtime.isCompleted) allowRealtime.complete();
         if (!transport.releasePage.isCompleted)
           transport.releasePage.complete();

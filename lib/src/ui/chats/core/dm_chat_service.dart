@@ -381,16 +381,24 @@ class DmChatService implements IChatService {
 
   @override
   Future<String> sendText(String text,
-      {String? replyToId, List<String>? fileIds}) async {
+      {String? replyToId,
+      List<String>? fileIds,
+      bool Function(String)? canStart,
+      void Function(String)? onOptimistic,
+      Future<void> Function()? onAttachmentQueued}) async {
     _requireOnline();
     final cid = await ensureChatId();
+    if (canStart != null && !canStart(cid)) return '';
     return DmApi.sendText(
-        chatId: cid, text: text, replyToId: replyToId, fileIds: fileIds);
+        chatId: cid, text: text, replyToId: replyToId, fileIds: fileIds,
+        onOptimistic: onOptimistic, onAttachmentQueued: onAttachmentQueued);
   }
 
-  Future<String> retryFailedText(Message message) async {
+  Future<String> retryFailedText(Message message,
+      {bool Function()? canStart}) async {
     _requireOnline();
     final cid = await ensureChatId();
+    if (canStart != null && !canStart()) return '';
     return DmApi.retryFailedText(chatId: cid, message: message);
   }
 

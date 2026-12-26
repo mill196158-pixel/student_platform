@@ -338,10 +338,10 @@ class MessageBubble extends StatelessWidget {
                                   !localOnly &&
                                   !message.isLocal,
                             ),
-                          ] else if (message.isLocal &&
-                              message.outboundFileIds.isNotEmpty &&
+                          ] else if (message.outboundFileIds.isNotEmpty &&
                               (attachments == null ||
                                   attachments!.isEmpty)) ...[
+                            // Acknowledgement can precede the attachment metadata.
                             _TextMessageContent(
                               text: 'Вложение',
                               time: displayTime,

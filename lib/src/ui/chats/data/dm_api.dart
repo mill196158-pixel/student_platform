@@ -14,6 +14,8 @@ import 'package:student_platform/src/ui/chats/core/chat_messages_load_state.dart
 import 'package:student_platform/src/utils/safe_debug_log.dart';
 import 'chat_sync_realtime_gate.dart';
 
+class DmAttachmentSaveException implements Exception {}
+
 enum ConfirmedDmSource { serverRpc }
 
 class ConfirmedDmPage {
@@ -1373,6 +1375,8 @@ class DmApi {
     String? replyToId,
     List<String>? fileIds,
     String? clientKey,
+    void Function(String)? onOptimistic,
+    Future<void> Function()? onAttachmentQueued,
   }) async {
     final uid = _sb.auth.currentUser?.id;
     if (uid == null) throw Exception('Not authenticated');
@@ -1388,10 +1392,32 @@ class DmApi {
       existingClientId: clientKey,
       fileIds: ids,
     );
+    onOptimistic?.call(optimisticId);
     final optimistic = ChatMessageCacheStore.messagesSync(chatId, userId: uid)
         .firstWhere((m) => m.id == optimisticId);
     // Persist the original key and payload before the request can commit remotely.
-    await ChatMessageCacheStore.upsert(chatId, optimistic, userId: uid);
+    if (onAttachmentQueued != null && ids.isNotEmpty) {
+      try {
+        await ChatMessageCacheStore.persistPendingSend(uid, chatId, optimisticId);
+      } catch (_) {
+        if (isCurrentSession()) {
+          final restored = await ChatMessageCacheStore.remove(
+              chatId, optimisticId, userId: uid);
+          if (isCurrentSession()) {
+            _emitView(chatId, ChatMessagesViewState(
+              phase: ChatMessagesLoadPhase.ready,
+              messages: restored.messages,
+              hasSnapshot: restored.found,
+              hasMoreBefore: restored.hasMoreBefore,
+            ));
+          }
+        }
+        throw DmAttachmentSaveException();
+      }
+      if (isCurrentSession()) await onAttachmentQueued();
+    } else {
+      await ChatMessageCacheStore.upsert(chatId, optimistic, userId: uid);
+    }
     if (!isCurrentSession()) throw StateError('Session changed before send');
     late final String mid;
     try {
@@ -1420,9 +1446,16 @@ class DmApi {
           : await loadMessageById(chatId: chatId, messageId: mid);
     } catch (_) {}
     if (!isCurrentSession()) return mid;
+    // Realtime can deliver the acknowledged row before the targeted read
+    // finishes. Keep its attachment metadata when that read fails.
+    hydrated ??= ChatMessageCacheStore.messagesSync(chatId, userId: uid)
+        .where((m) =>
+            !m.isLocal && m.id == mid && m.chatId == chatId && m.authorId == uid)
+        .firstOrNull;
     final confirmed = hydrated ??
         optimistic.copyWith(
           id: mid,
+          clearClientId: true,
           deliveryStatus: MessageDeliveryStatus.sent,
         );
     try {
@@ -1449,7 +1482,19 @@ class DmApi {
     required String chatId,
     required Message message,
   }) async {
-    if (!message.isFailed) return '';
+    final uid = _sb.auth.currentUser?.id;
+    if (uid == null || message.authorId != uid || message.chatId != chatId ||
+        !message.isFailed || message.requiresExplicitAcknowledgement) return '';
+    final retryKey = message.clientId ?? message.id;
+    if (retryKey.isEmpty) return '';
+    // A stale bubble is not authority to send. Re-read the failed payload
+    // from this user's current conversation after any async route lookup.
+    final pending = ChatMessageCacheStore.messagesSync(chatId, userId: uid)
+        .where((m) => m.authorId == uid && m.chatId == chatId && m.isFailed &&
+            !m.requiresExplicitAcknowledgement && (m.clientId ?? m.id) == retryKey)
+        .firstOrNull;
+    if (pending == null) return '';
+    message = pending;
     final text = message.text;
     final replyToId = message.replyToId;
     final fileIds = message.outboundFileIds.isNotEmpty

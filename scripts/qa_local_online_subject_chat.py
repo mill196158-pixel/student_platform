@@ -2,7 +2,7 @@
 
 Usage: python scripts/qa_local_online_subject_chat.py --fresh --file-origin
 Use --push-same, --switch, --ui-paging, --ui-search, --ui-student, --paging, --restart, --ack-crash,
---clean-device, --drafts or --events for the other journeys. Add --online-restart-probe
+--clean-device, --drafts, --send-interruption or --events for the other journeys. Add --online-restart-probe
 to --restart on Windows to hold the server page during a third process launch. Accepts an existing local QA config
 instead of --fresh. Fresh accounts lease missing local chat RPCs for send/list
 tests and a scoped Realtime publication for --events. Existing configurations
@@ -142,7 +142,7 @@ def run_fresh(args):
             recipientId=uid, login=login, email=email, password=password,
             peerId=peer, peerEmail=peer_email, peerPassword=peer_password,
             anonKey=status["ANON_KEY"], port=55321)), encoding="utf-8")
-        if set(args) & {"--switch", "--ui-paging", "--ui-search", "--ui-student", "--paging", "--ack", "--ack-crash", "--events"}:
+        if set(args) & {"--switch", "--ui-paging", "--ui-search", "--ui-student", "--paging", "--ack", "--ack-crash", "--events", "--send-interruption"}:
             from qa_local_dm_messages import chat_journey_rpcs, dm_schema, value
             stack.enter_context(chat_journey_rpcs())
             if "--events" in args and value("""
@@ -151,6 +151,50 @@ def run_fresh(args):
                     and tablename='messages');""") == "t":
                 stack.enter_context(dm_schema((uid, peer)))
         return subprocess.call([sys.executable, __file__, str(config), *args], cwd=ROOT)
+
+
+def verify_interrupted_send(directory, phase, ids, identity, result):
+    """Independent SQL oracle, including every new row across both main chats."""
+    from qa_local_dm_messages import value
+
+    root = Path(directory)
+    marker = root / phase
+    if not marker.is_file() or (result != 0) != (phase != "recover-send"):
+        raise RuntimeError(f"Unexpected Flutter termination for {phase}: {result}")
+    reports = [json.loads((root / name).read_text(encoding="utf-8"))
+               for name in ("before-rpc", "after-commit", "recover-send")
+               if (root / name).exists()]
+    attempts = [item for report in reports for item in report["attempts"]]
+    clients = {a["client"] for a in attempts}
+    count = {"before-rpc": 1, "after-commit": 3, "recover-send": 6}[phase]
+    if (len(reports) != len({report["pid"] for report in reports}) or
+            len(attempts) != count or len(clients) != count or
+            not all(c.startswith("local_team_send_") for c in clients)):
+        raise AssertionError(f"Expected {count} distinct local sends in separate processes")
+    if attempts[0]["server"] is not None:
+        raise AssertionError("The interrupted first request reached the server")
+    chat, other = ids["chat"], ids["coldChat"]
+    spec = [(chat, ids["answer"], ids["questionId"]),
+            (chat, ids["committed"], None),
+            (chat, ids["delayed"], None),
+            (other, ids["delayed"], None),
+            (chat, ids["next"], None)]
+    expected = [(str(UUID(a["server"])), destination, identity, text, parent)
+                for a, (destination, text, parent) in zip(attempts[1:], spec)]
+    actual = json.loads(value(f"""
+        select coalesce(json_agg(json_build_array(id, chat_id, author_id, body, reply_to_id)
+            order by created_at, id), '[]'::json)
+          from public.messages where chat_id in ('{chat}', '{other}');"""))
+    if not ids["baseline"].issubset({row[0] for row in actual}):
+        raise AssertionError("An original message disappeared")
+    actual = [row for row in actual if row[0] not in ids["baseline"]]
+    if sorted(map(tuple, actual)) != sorted(expected):
+        raise AssertionError(f"PostgreSQL rows differ at {phase}: {actual} vs {expected}")
+    if phase == "after-commit":
+        if reports[-1]["verifiedRetry"] != expected[0][0]:
+            raise AssertionError("Explicit UI retry did not match its PostgreSQL row")
+        print("PASS TEAM 02 canceled accidental resend then retried explicitly, exact answer once", flush=True)
+    print(f"PASS team SQL {phase}: {len(actual)} new rows, exact ids, chats, parents, authors and text, {count} distinct client IDs", flush=True)
 
 
 def main():
@@ -173,13 +217,14 @@ def main():
     body = "QA subject discussion " + message[:8]
     manifest = run_dir / f"online-subject-{offering}.json"
     events = "--events" in sys.argv[2:]
-    restart = "--clean-device" in sys.argv[2:] or "--restart" in sys.argv[2:] or "--ack" in sys.argv[2:] or "--ack-crash" in sys.argv[2:] or "--drafts" in sys.argv[2:] or events
+    interrupted = "--send-interruption" in sys.argv[2:]
+    restart = "--clean-device" in sys.argv[2:] or "--restart" in sys.argv[2:] or "--ack" in sys.argv[2:] or "--ack-crash" in sys.argv[2:] or "--drafts" in sys.argv[2:] or events or interrupted
     paging = "--paging" in sys.argv[2:]
     student = "--ui-student" in sys.argv[2:]
-    if student:
-        if (sys.argv[2:] != ["--ui-student"] or identity == peer or
+    if student or interrupted:
+        if (len(sys.argv[2:]) != 1 or identity == peer or
                 settings["port"] != 55321 or not settings["login"].startswith("e2e_subject_")):
-            raise ValueError("Use --fresh --ui-student with a disposable local fixture")
+            raise ValueError("Use --fresh with one disposable student journey")
         from qa_local_dm_messages import value
         local_pair = value(f"""select count(*) from public.users u
             join auth.users a on a.id = u.id and a.email = u.login || '@student.local'
@@ -187,6 +232,11 @@ def main():
                or (u.id = '{peer}' and u.login ~ '^e2e_subject_peer_[0-9a-f]{{10}}$');""")
         if local_pair != "2":
             raise ValueError("Both accounts must be local disposable subject students")
+    if interrupted:
+        ids.update(interrupted=True, questionId=str(uuid4()), answer="I can bring the plans",
+                   committed="The first floor is ready", delayed="Meet in room 16",
+                   next="Bring the blue folder")
+    if student:
         ids.update(uiStudent=True, firstQuestion=str(uuid4()), lastQuestion=str(uuid4()),
                    forwarded=str(uuid4()), question="В какой аудитории?",
                    answer="Вторая пара\nКорпус Б, 405")
@@ -328,6 +378,11 @@ def main():
                     commit;""")
             sql(f"""insert into messages(chat_id,author_id,content,body) values
                 ('{ids['coldChat']}','{identity}','Cold history marker','Cold history marker');""")
+            if interrupted:
+                sql(f"""insert into messages(id,chat_id,author_id,content,body) values
+                    ('{ids['questionId']}','{chat}','{peer}','Who has the plans?','Who has the plans?');""")
+                ids["baseline"] = set(value(f"""select id from public.messages
+                    where chat_id in ('{chat}', '{ids["coldChat"]}');""").splitlines())
             if events:
                 sql(f"""insert into messages(id,chat_id,author_id,content,body) values
                     ('{ids['eventEdit']}','{chat}','{peer}','Peer original marker','Peer original marker'),
@@ -340,6 +395,8 @@ def main():
             ):
                 env["STUDENT_RESTART_STORAGE"] = directory
                 phases = ("clean-device",) if "--clean-device" in sys.argv else ("online", "offline")
+                if interrupted:
+                    phases = ("before-rpc", "after-commit", "recover-send")
                 if online_restart_probe:
                     env["STUDENT_ONLINE_RESTART_PROBE"] = "1"
                     phases += ("online-restart",)
@@ -347,7 +404,9 @@ def main():
                     env["STUDENT_RESTART_PHASE"] = phase
                     result = subprocess.call([*flutter_test,
                         "test/ordinary_chat_restart_local_test.dart"], cwd=ROOT, env=env)
-                    if phase == "online" and ids.get("crash"):
+                    if interrupted:
+                        verify_interrupted_send(directory, phase, ids, identity, result)
+                    elif phase == "online" and ids.get("crash"):
                         from qa_local_dm_messages import value
                         marker = Path(directory) / "confirmed-before-exit"
                         if not marker.is_file() or result == 0:

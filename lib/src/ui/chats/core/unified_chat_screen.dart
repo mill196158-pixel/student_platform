@@ -75,6 +75,7 @@ import '../data/blocks_api.dart';
 import '../dm_title.dart';
 
 import 'i_chat_service.dart';
+import 'chat_message_cache_store.dart';
 import 'dm_chat_service.dart';
 import 'chat_messages_load_state.dart';
 
@@ -253,6 +254,8 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
   // Блокировка повторных отправок и индикатор фоновых загрузок
   bool _isSending = false;
+  final _retryingDmKeys = <String>{};
+  final _sendingAttachmentIds = <String>{};
   bool get _isUploadingAttachments => _preparingForward || _att.hasActiveUploads;
   bool get _hasFailedAttachments => _forwardPreparationFailed || _att.hasFailedUploads;
 
@@ -851,6 +854,30 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       if (!mounted || !owner.canRead) return;
       if (_draftRevisionDm != beforeRevision) throw StateError('Composer changed during draft hydration');
       return;
+    }
+    // A crash can occur between saving the outgoing row and retiring its
+    // draft. An upload id belongs to one message, never two sends. Keep
+    // unrelated edits, even a different file with the very same name.
+    final draftFiles = (draft['files'] as List?)?.whereType<Map>().toList();
+    if (draftFiles != null && draftFiles.isNotEmpty) {
+      final history = ChatMessageCacheStore.messagesSync(
+          _currentChatIdDm!, userId: owner.userId);
+      for (final message in history.where((m) => m.authorId == owner.userId)) {
+        final ids = {
+          ...message.outboundFileIds,
+          ...?message.attachments?.map((f) => f.id),
+        };
+        if (ids.isEmpty) continue;
+        final removed = draftFiles.where((f) => ids.contains(f['uploadedFileId'])).length;
+        if (removed == 0) continue;
+        draftFiles.removeWhere((f) => ids.contains(f['uploadedFileId']));
+        draft['files'] = draftFiles;
+        if (draftFiles.isEmpty && (draft['text'] as String?)?.trim() == message.text.trim() &&
+            (draft['reply'] as Map?)?['id'] == message.replyToId) {
+          draft['text'] = '';
+          draft['reply'] = null;
+        }
+      }
     }
     _applyAccountDraftDm(draft);
     if (mounted) setState(() {});
@@ -2025,6 +2052,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
     _isSending = true;
     final personalChat = _isDm;
+    String? localSendKey;
     final currentSendTarget = _captureSendTarget();
     setState(() {});
     try {
@@ -2240,53 +2268,61 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       final replyId = _replyTo?.id;
       final files = _att.getPendingFiles();
 
-      // Clear composer immediately so the bubble can appear without waiting
-      // on the network round-trip (optimistic UI lives in DmApi.sendText).
-      _ctrl.clear();
-      final replyToClear = _replyTo;
-      setState(() => _replyTo = null);
-      FocusScope.of(context).unfocus();
-      unawaited(_clearDraftDm());
-
       if (files.isNotEmpty) {
-        final paths = files.map((f) => f.path).toList();
-        const maxTries = 40;
-        var tries = 0;
-        List<String> fileIds = [];
-        while (tries < maxTries) {
-          final ready = <String>[];
-          for (final p in paths) {
-            final f = _att.pending.firstWhere(
-              (x) => x.path == p,
-              orElse: () => LocalAttach(
-                  path: '', name: '', mimeType: '', size: 0, isImage: false),
-            );
-            if ((f.path?.isNotEmpty ?? false) && f.uploadedFileId != null) {
-              ready.add(f.uploadedFileId!);
-            }
-          }
-          if (ready.length == paths.length) {
-            fileIds = ready;
-            break;
-          }
-          tries++;
-          await Future.delayed(const Duration(milliseconds: 200));
-        }
-        if (fileIds.isEmpty) {
-          if (mounted) {
-            _ctrl.text = trimmed;
-            setState(() => _replyTo = replyToClear);
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Файлы загружаются, подождите...')),
-            );
-          }
+        if (files.any((file) => !file.isUploaded || (file.uploadedFileId ?? '').isEmpty)) {
+          _showSnack('Не все файлы готовы. Дождитесь загрузки или повторите её.');
           return;
         }
-        await widget.service
-            .sendText(trimmed, replyToId: replyId, fileIds: fileIds);
-        _att.clear();
+        _sendingAttachmentIds.addAll(files.map((f) => f.localId));
+        final snapshot = ForwardAttachmentSnapshot(files);
+        final fileIds = files.map((f) => f.uploadedFileId!).toList(growable: false);
+        final service = widget.service;
+        final chat = _currentChatIdDm;
+        final owner = _draftOwnerDm;
+        final input = _ctrl.text;
+        Future<void> retireDraft() async {
+          if (!mounted || !identical(widget.service, service) ||
+              _currentChatIdDm != chat || (owner != null && !owner.canRead)) return;
+          // The persisted row owns the files (including any explicit retry).
+          // An acknowledgement must never cancel someone’s next upload.
+          _att.forgetConfirmedSent(snapshot.containsUnchanged);
+          if (_ctrl.text == input) _ctrl.clear();
+          if (_replyTo?.id == replyId) setState(() => _replyTo = null);
+          if (_ctrl.text.isEmpty) FocusScope.of(context).unfocus();
+          await _clearDraftDm();
+          try {
+            await _draftWriterDm?.settleCurrentWrite().timeout(const Duration(seconds: 2));
+          } on TimeoutException {
+            // The persisted outgoing row also filters a stale draft at startup.
+          }
+        }
+
+        if (service is DmChatService) {
+          await service.sendText(trimmed, replyToId: replyId, fileIds: fileIds,
+              canStart: (id) => currentSendTarget() && id == chat &&
+                  !_dmSessionChanged && _canComposeDm && snapshot.sameState(_att.pending),
+              onOptimistic: (key) => localSendKey = key,
+              onAttachmentQueued: retireDraft);
+        } else {
+          await service.sendText(trimmed, replyToId: replyId, fileIds: fileIds);
+          if (currentSendTarget()) await retireDraft();
+        }
       } else {
-        await widget.service.sendText(trimmed, replyToId: replyId);
+        _ctrl.clear();
+        setState(() => _replyTo = null);
+        FocusScope.of(context).unfocus();
+        unawaited(_clearDraftDm());
+        final service = widget.service;
+        if (service is DmChatService) {
+          await service.sendText(trimmed, replyToId: replyId,
+              onOptimistic: (key) => localSendKey = key);
+        } else {
+          await service.sendText(trimmed, replyToId: replyId);
+        }
+      }
+    } on DmAttachmentSaveException {
+      if (currentSendTarget()) {
+        _showSnack('Не удалось сохранить отправку. Проверьте свободное место и повторите.');
       }
     } catch (e) {
       if (durableForwards && _durableBlocked && !plainLegacyText) {
@@ -2300,13 +2336,16 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
         return;
       }
       if (personalChat && (ChatFileAccess.isOfflineFailure(e) || e is PostgrestException)) {
-        if (currentSendTarget()) {
+        if (currentSendTarget() && (localSendKey == null ||
+            widget.service.currentMessages.any((m) => m.isLocal &&
+                (m.clientId ?? m.id) == localSendKey))) {
           _showSnack('Отправка не подтверждена. Проверьте сообщение в чате.');
         }
         return;
       }
       rethrow;
     } finally {
+      _sendingAttachmentIds.clear();
       _isSending = false;
       if (mounted) setState(() {});
     }
@@ -2320,18 +2359,35 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     final svc = widget.service;
     if (svc is! DmChatService) return;
     final currentSendTarget = _captureSendTarget();
+    bool canRetry() => currentSendTarget() && !_dmSessionChanged &&
+        _canComposeDm && message.chatId == _currentChatIdDm &&
+        message.authorId == svc.currentUserId && message.isFailed;
+    if (!canRetry()) return;
+    // A second tap can reach the failed row before its sending state paints.
+    // Keep other failed messages independently retryable.
+    final key = message.clientId ?? message.id;
+    if (!_retryingDmKeys.add(key)) return;
     try {
-      await svc.retryFailedText(message);
+      await svc.retryFailedText(message, canStart: canRetry);
     } catch (e) {
       if (BlocksApi.isDmBlockedError(e)) {
         await _applyDmBlockedFromServer(currentSendTarget);
         return;
       }
-      if (currentSendTarget()) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Не удалось отправить')),
-        );
+      if (!currentSendTarget()) return;
+      if (ChatFileAccess.isOfflineFailure(e)) {
+        // Realtime may already have reconciled this retry before the HTTP
+        // response was lost. Only warn for a still-pending local message.
+        final pending = svc.currentMessages.any(
+            (m) => m.isLocal && (m.clientId ?? m.id) == key);
+        if (pending) {
+          _showSnack('Отправка не подтверждена. Проверьте сообщение в чате.');
+        }
+        return;
       }
+      _showSnack('Не удалось отправить');
+    } finally {
+      _retryingDmKeys.remove(key);
     }
   }
 
@@ -2951,8 +3007,10 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                                           (x) => x.path == '__FG__');
                                     });
                                   } else {
-                                    final local = _att.pending.firstWhere(
-                                        (f) => f.localId == ui.localId);
+                                    if (_sendingAttachmentIds.contains(ui.localId)) return;
+                                    final local = _att.pending.where(
+                                        (f) => f.localId == ui.localId).firstOrNull;
+                                    if (local == null) return;
                                     if (local.canCancel) {
                                       _att.cancel(local);
                                     } else {
@@ -3045,8 +3103,10 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                                           (x) => x.path == '__FG__');
                                     });
                                   } else {
-                                    final local = _att.pending.firstWhere(
-                                        (f) => f.localId == ui.localId);
+                                    if (_sendingAttachmentIds.contains(ui.localId)) return;
+                                    final local = _att.pending.where(
+                                        (f) => f.localId == ui.localId).firstOrNull;
+                                    if (local == null) return;
                                     if (local.canCancel) {
                                       _att.cancel(local);
                                     } else {

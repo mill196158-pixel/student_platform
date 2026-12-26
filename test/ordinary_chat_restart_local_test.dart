@@ -27,6 +27,7 @@ import 'package:student_platform/src/themes/themes.dart';
 import 'package:student_platform/src/ui/chats/core/cached_chat_composer.dart';
 import 'package:student_platform/src/ui/chats/core/project_chat_server_cache.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_gate.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_bar.dart';
 import 'package:student_platform/src/ui/chats/my_chats_screen.dart';
 import 'package:student_platform/src/ui/info/info_screen.dart';
 import 'package:student_platform/src/ui/navigation/cached_team_chat_directory.dart';
@@ -43,6 +44,31 @@ class _DraftDirectory extends PathProviderWindows {
   Future<String?> getApplicationSupportPath() async => folder;
 }
 
+// Use real, isolated Windows preferences except for the specific pre-send
+// receipt write. A normal draft must already exist on disk in each case.
+class _InterruptibleDraftPreferences extends SharedPreferencesWindows {
+  String? fault;
+  int intercepted = 0;
+  final release = Completer<void>();
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (fault != null && key.startsWith('flutter.account_draft_v1_') &&
+        value is String && value.contains('"pendingTextClientId"')) {
+      intercepted++;
+      switch (fault) {
+        case 'false':
+          return false;
+        case 'exception':
+          throw const FileSystemException('QA preferences write denied');
+        case 'timeout':
+          await release.future;
+      }
+    }
+    return super.setValue(valueType, key, value);
+  }
+}
+
 class _Sockets extends HttpOverrides {}
 
 class _Loopback extends http.BaseClient {
@@ -53,12 +79,16 @@ class _Loopback extends http.BaseClient {
   final requests = <String>[];
   final chatPageBodies = <Map<String, dynamic>>[];
   Completer<void>? chatPageGate;
+  Future<http.StreamedResponse> Function(http.Request)? interceptSend;
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     if (request.url.origin != 'http://127.0.0.1:55321')
       throw StateError('Only local Supabase is allowed');
     requests.add(request.url.path);
     if (offline) throw const SocketException('Offline phase');
+    if (interceptSend != null && request.url.path == '/rest/v1/rpc/send_chat_message') {
+      return interceptSend!(request as http.Request);
+    }
     if (request.url.path == '/rest/v1/rpc/get_chat_messages_page' &&
         chatPageGate != null) {
       chatPageBodies.add(
@@ -99,7 +129,10 @@ void main() {
       expect(File('$storage/history.db').existsSync(), isFalse);
     }
     final transport = _Loopback(offline);
-    if (ids['drafts'] == true || enableOnlineRestart) {
+    if (ids['interrupted'] == true) {
+      SharedPreferencesStorePlatform.instance = _InterruptibleDraftPreferences()
+        ..pathProvider = _DraftDirectory(storage!);
+    } else if (ids['drafts'] == true || enableOnlineRestart) {
       SharedPreferencesStorePlatform.instance = SharedPreferencesWindows()
         ..pathProvider = _DraftDirectory(storage!);
     } else {
@@ -130,7 +163,7 @@ void main() {
         authOptions: const FlutterAuthClientOptions(
             autoRefreshToken: false, detectSessionInUri: false)));
     final auth = Supabase.instance.client.auth;
-    if (offline || onlineRestart) {
+    if (offline || onlineRestart || (ids['interrupted'] == true && sessionFile.existsSync())) {
       await tester
           .runAsync(() => auth.recoverSession(sessionFile.readAsStringSync()));
     } else {
@@ -435,7 +468,10 @@ void main() {
       return;
     }
     await wait(find.byType(TeamDetailsScreen));
-    if (ids['drafts'] == true) {
+    if (ids['interrupted'] == true) {
+      await _interruptedTeamSend(tester, transport, ids, auth.currentUser!.id,
+          storage!, Platform.environment['STUDENT_RESTART_PHASE']!, wait, openDirect);
+    } else if (ids['drafts'] == true) {
       Future<void> checkDraft(String id, String value) async {
         final screen = find.byType(TeamDetailsScreen);
         final editable =
@@ -736,4 +772,248 @@ void main() {
     await Supabase.instance.dispose();
     transport.close();
   }, skip: storage == null);
+}
+
+Future<void> _interruptedTeamSend(
+  WidgetTester tester,
+  _Loopback transport,
+  Map ids,
+  String owner,
+  String storage,
+  String phase,
+  Future<void> Function(Finder) wait,
+  Future<void> Function(String, bool) openDirect,
+) async {
+  final composer = find.byType(ChatComposerBar);
+  final field = find.descendant(of: composer, matching: find.byType(TextField));
+  final send = find.byTooltip('Отправить');
+  final confirm = find.text('Отправить ещё раз');
+  final question = ids['questionId'] as String;
+  final answer = ids['answer'] as String;
+  final committed = ids['committed'] as String;
+  final delayed = ids['delayed'] as String;
+  final next = ids['next'] as String;
+  final team = ids['team'] as String;
+  final secondTeam = ids['coldTeam'] as String;
+  TeamCubit cubit() => tester.element(composer).read<TeamCubit>();
+  ChatComposerBar editor() => tester.widget<ChatComposerBar>(composer);
+  Future<void> until(bool Function() done, String description) async {
+    for (var i = 0; i < 180 && !done(); i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+    expect(done(), isTrue, reason: description);
+  }
+  Future<void> tap(Finder target) async {
+    await wait(target.hitTestable());
+    await tester.tap(target.hitTestable().first);
+    await tester.pump();
+  }
+  Future<Map<String, dynamic>?> draft(String id) => tester.runAsync<Map<String, dynamic>?>(
+      () => AccountDraftStore().read('http://127.0.0.1:55321', owner, id, () => true));
+  Future<void> type(String text) async {
+    await wait(field);
+    await tester.enterText(field, text);
+    await tester.pump();
+    expect(editor().controller.text, text);
+  }
+  final attempts = <Map<String, dynamic>>[];
+  final delayedReply = Completer<void>();
+  String? verifiedRetry;
+  void checkpoint() {
+    File('$storage/$phase').writeAsStringSync(
+        jsonEncode({'pid': pid, 'attempts': attempts, 'verifiedRetry': verifiedRetry}),
+        flush: true);
+  }
+  void crash() {
+    checkpoint();
+    exit(73);
+  }
+  transport.interceptSend = (request) async {
+    final body = jsonDecode(request.body) as Map;
+    final current = cubit();
+    final pending = current.state.chat.singleWhere((m) => m.isSending);
+    expect(pending.id, pending.clientId);
+    expect(pending.id, startsWith(Message.teamSendClientIdPrefix));
+    expect(pending.authorId, owner);
+    expect(pending.text, body['p_text']);
+    expect(pending.replyToId, body['p_reply_to']);
+    expect(current.state.team.id, body['p_team_id']);
+    final record = <String, dynamic>{'client': pending.id, 'server': null};
+    attempts.add(record);
+    if (phase == 'before-rpc') {
+      if ((SharedPreferencesStorePlatform.instance as _InterruptibleDraftPreferences).fault != null) {
+        throw StateError('Send attempted after failed receipt');
+      }
+      expect(pending.text, answer);
+      expect(pending.replyToId, question);
+      crash();
+    }
+    final response = await transport.inner.send(request);
+    final bytes = await response.stream.toBytes();
+    expect(response.statusCode, 200);
+    record['server'] = jsonDecode(utf8.decode(bytes)) as String;
+    if (phase == 'after-commit' && pending.text == committed) {
+      // PostgreSQL has committed. No response or Realtime event reached Flutter.
+      expect(pending.replyToId, isNull);
+      crash();
+    }
+    if (pending.text == delayed && body['p_team_id'] == team) {
+      await delayedReply.future;
+    }
+    return http.StreamedResponse(Stream.value(bytes), response.statusCode,
+        headers: response.headers, request: request);
+  };
+  Future<void> sent(int index, String text, {String? parent}) async {
+    await until(() => attempts.length > index &&
+        attempts[index]['server'] != null &&
+        !editor().isSending && editor().controller.text.isEmpty &&
+        cubit().state.chat.any((m) => m.id == attempts[index]['server'] && !m.isLocal),
+        'Send $index must settle with the exact server id');
+    final rows = cubit().state.chat.where((m) => m.text == text);
+    expect(rows, hasLength(1));
+    expect(rows.single.replyToId, parent);
+    expect(rows.single.id, attempts[index]['server']);
+    expect(rows.single.clientId, isNull);
+    expect(rows.single.authorId, owner);
+    expect(attempts, hasLength(index + 1));
+    await wait(find.byKey(ValueKey('message-${rows.single.id}')));
+  }
+  await wait(field);
+  expect(cubit().state.team.id, team);
+  if (phase == 'before-rpc') {
+    final peer = find.descendant(
+        of: find.byKey(ValueKey('message-$question')),
+        matching: find.textContaining('Who has the plans?', findRichText: true));
+    await wait(peer.hitTestable());
+    await tester.longPress(peer.hitTestable().first);
+    await tester.pump(const Duration(milliseconds: 350));
+    await tap(find.text('Ответить'));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(editor().replyTo?.id, question);
+    await type(answer);
+    await tester.pump(const Duration(milliseconds: 450));
+    final prefs = SharedPreferencesStorePlatform.instance as _InterruptibleDraftPreferences;
+    Future<void> checkOrdinaryDraft() async {
+      expect((await draft(team))?['text'], answer);
+      final disk = SharedPreferencesWindows()..pathProvider = _DraftDirectory(storage);
+      final persisted = (await tester.runAsync(disk.getAll))!;
+      final record = persisted.entries
+          .where((entry) => entry.key.startsWith('flutter.account_draft_v1_'))
+          .map((entry) => jsonDecode(entry.value as String) as Map)
+          .singleWhere((row) => row['owner'] == owner && row['conversation'] == team);
+      expect(record['draft']['text'], answer);
+      expect(record['draft']['reply']['id'], question);
+      expect(record['draft']['pendingTextClientId'], isNull);
+    }
+    await checkOrdinaryDraft();
+    for (final fault in ['false', 'exception', 'timeout']) {
+      final hits = prefs.intercepted;
+      prefs.fault = fault;
+      await tap(send);
+      await until(() => prefs.intercepted > hits && !editor().isSending,
+          'Failed receipt must release the composer');
+      expect(attempts, isEmpty, reason: 'No send RPC after a $fault preferences write');
+      expect(transport.requests.where((p) => p.endsWith('/send_chat_message')), isEmpty);
+      expect(editor().controller.text, answer);
+      expect(editor().replyTo?.id, question);
+      expect(find.textContaining('Сообщение не отправлено'), findsOneWidget);
+      expect(confirm, findsNothing);
+      prefs.fault = null;
+      if (fault == 'timeout') prefs.release.complete();
+      await tester.pump(const Duration(milliseconds: 350));
+      await checkOrdinaryDraft();
+      ScaffoldMessenger.of(tester.element(composer)).removeCurrentSnackBar();
+      await tester.pump();
+      print('PASS TEAM receipt $fault: zero send RPCs, visible error, draft and parent retained on disk');
+    }
+    await type('$answer.');
+    await type(answer);
+    await tap(send);
+    await until(() => false, 'Expected pre-RPC process exit');
+  }
+  final before = phase == 'after-commit';
+  final previous = jsonDecode(File('$storage/${before ? 'before-rpc' : 'after-commit'}')
+      .readAsStringSync()) as Map;
+  final attempt = (previous['attempts'] as List).last as Map;
+  final oldText = before ? answer : committed;
+  await until(() => editor().controller.text == oldText, 'Interrupted draft restored');
+  expect(editor().replyTo?.id, before ? question : null);
+  final saved = await draft(team);
+  expect(saved?['text'], oldText);
+  expect((saved?['reply'] as Map?)?['id'], before ? question : null);
+  expect(attempts, isEmpty);
+  if (before) {
+    expect(cubit().state.chat.where((m) => m.text == answer), isEmpty);
+    print('PASS TEAM 01 process died before dispatch, restored exact parent + unsent draft, no automatic send pid=$pid');
+  } else {
+    await wait(find.byKey(ValueKey('message-${attempt['server']}')));
+    expect(cubit().state.chat.where((m) => m.text == committed), hasLength(1));
+    expect(cubit().state.chat.where((m) => m.isSending || m.isUnconfirmed), isEmpty);
+  }
+  await tap(send);
+  await wait(confirm);
+  expect(saved?['pendingTextClientId'], attempt['client'],
+      reason: 'Remember the interrupted attempt, not just a matching text');
+  await tap(find.text('Отмена'));
+  await tester.pump(const Duration(milliseconds: 350));
+  expect(attempts, isEmpty);
+  expect(editor().controller.text, oldText);
+  expect(editor().replyTo?.id, before ? question : null);
+  if (before) {
+    await tap(send);
+    await tap(confirm);
+    await sent(0, answer, parent: question);
+    verifiedRetry = attempts.single['server'] as String;
+    await type(committed);
+    await tap(send);
+    await until(() => false, 'Expected process exit after PostgreSQL commit');
+  }
+  print('PASS TEAM 03 crash after commit, exact row restored, canceled accidental duplicate pid=$pid');
+  await type(delayed);
+  await tap(send);
+  await until(() => attempts.isNotEmpty && attempts.first['server'] != null,
+      'Wait for first chat write with blocked response');
+  await tester.tapAt(tester.getCenter(send));
+  await tester.pump();
+  expect(attempts, hasLength(1));
+  expect(cubit().state.chat.singleWhere((m) => m.isSending).clientId,
+      attempts.first['client']);
+  await type(next);
+  await tester.pump(const Duration(milliseconds: 450));
+  expect((await draft(team))?['text'], next);
+  expect((await draft(team))?['pendingTextClientId'], isNull);
+  print('PASS TEAM 04 edited recovered draft, ignored second tap, next draft saved during pending ack');
+  final prior = cubit();
+  await tester.binding.handlePopRoute();
+  await tester.pump(const Duration(milliseconds: 400));
+  await openDirect('cold', false);
+  await wait(field);
+  await wait(find.text('Cold history marker'));
+  expect(prior.isClosed, isTrue);
+  expect(cubit().state.team.id, secondTeam);
+  expect(editor().controller.text, isEmpty);
+  await type(delayed);
+  await tap(send);
+  await sent(1, delayed);
+  delayedReply.complete();
+  await tester.pump(const Duration(milliseconds: 450));
+  expect(cubit().state.chat.any((m) => m.id == attempts.first['server']), isFalse);
+  expect(cubit().state.chat.where((m) => m.text == delayed), hasLength(1));
+  expect((await draft(team))?['text'], next);
+  expect((await draft(secondTeam))?['text'], isEmpty);
+  print('PASS TEAM 05 identical text in a second team while first ack delayed, distinct IDs and drafts');
+  await openDirect('', false);
+  await wait(field);
+  await until(() => editor().controller.text == next, 'First team must retain the new draft');
+  await wait(find.byKey(ValueKey('message-${attempts.first['server']}')));
+  expect(cubit().state.team.id, team);
+  expect(cubit().state.chat.where((m) => m.text == delayed), hasLength(1));
+  expect(cubit().state.chat.where((m) => m.isLocal), isEmpty);
+  expect(editor().replyTo, isNull);
+  await tap(send);
+  await sent(2, next);
+  expect((await draft(team))?['text'], isEmpty);
+  print('PASS TEAM 06 returned to first team after late ack, sent retained draft once');
+  checkpoint();
 }
