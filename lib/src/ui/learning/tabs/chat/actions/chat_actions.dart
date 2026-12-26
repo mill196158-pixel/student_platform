@@ -1,4 +1,5 @@
 import 'package:student_platform/src/services/chat_file_access.dart';
+import 'package:student_platform/src/ui/chats/core/forward_payload.dart';
 // lib/src/ui/learning/tabs/chat/actions/chat_actions.dart
 import 'dart:convert';
 import 'dart:math' as math;
@@ -72,30 +73,71 @@ class ChatActions {
     }
   }
 
-  static String _copyTextForMessage(Message message) {
-    final text = ChatCardPreview.forMessage(message).trim();
-    if (text.isEmpty) return '';
+  static String copyTextForMessage(Message message) {
+    final forward = message.forward;
+    if (message.type == MessageType.forward) {
+      // The server representation can also keep the transport JSON in body.
+      // Never fall back to it when the bounded Message parser rejected it.
+      if (forward == null) return '';
+      return forward.items
+          .map((item) => _copyVisibleText((item.text ?? '').trim(), 0))
+          .where((text) => text.isNotEmpty)
+          .join('\n');
+    }
+    return _copyVisibleText(ChatCardPreview.forMessage(message).trim(), 0);
+  }
+
+  static bool _isForwardEnvelope(String text) {
+    if (!text.startsWith('{')) return false;
+    try {
+      final data = jsonDecode(text);
+      if (data is! Map) return false;
+      final nested = data['forward'] ?? data['forward_payload'];
+      return data.containsKey('from_chat_id') ||
+          (data['fg'] == 1 && data.containsKey('items')) ||
+          (nested is Map &&
+              (nested.containsKey('from_chat_id') || nested.containsKey('items')));
+    } on FormatException {
+      // A truncated cached envelope can still contain source identifiers.
+      return text.contains('"from_chat_id"') ||
+          (text.contains('"fg"') && text.contains('"items"'));
+    }
+  }
+
+  // A forward can contain other forwards. Copy only their rendered text,
+  // including captions, with the same depth limit as ForwardGroupBubble.
+  static String _copyVisibleText(String text, int depth) {
+    if (text.isEmpty || _isForwardEnvelope(text)) return '';
+    if (ChatCardPreview.looksLikeCardJson(text)) {
+      return ChatCardEnvelope.tryParse(text)?.humanPreview() ?? 'Сообщение';
+    }
 
     final markerIndex = text.indexOf('__FG__:');
     if (markerIndex < 0) return text;
+    if (depth > 3) {
+      final preview = ForwardPayload.displayText(text);
+      return _isForwardEnvelope(preview) ? '' : preview;
+    }
 
     final visiblePrefix = text.substring(0, markerIndex).trim();
     final raw = text.substring(markerIndex + '__FG__:'.length).trim();
     final parts = <String>[
       if (visiblePrefix.isNotEmpty) visiblePrefix,
     ];
+    void addPart(Object? value) {
+      if (value is! String) return;
+      final visible = _copyVisibleText(value.trim(), depth + 1);
+      if (visible.isNotEmpty) parts.add(visible);
+    }
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
-        final caption = (decoded['caption'] ?? '').toString().trim();
-        if (caption.isNotEmpty) parts.add(caption);
+        addPart(decoded['caption']);
         final items = decoded['items'];
         if (items is List) {
           for (final item in items) {
             if (item is! Map) continue;
-            final itemText =
-                (item['x'] ?? item['text'] ?? '').toString().trim();
-            if (itemText.isNotEmpty) parts.add(itemText);
+            addPart(item['x'] ?? item['text']);
           }
         }
       }
@@ -105,7 +147,7 @@ class ChatActions {
 
   static bool _hasCopyableContent(Message message) {
     if ((message.attachments ?? const <ChatFile>[]).isNotEmpty) return true;
-    return _copyTextForMessage(message).isNotEmpty;
+    return copyTextForMessage(message).isNotEmpty;
   }
 
   static Future<void> copyMessageToClipboard(Message message) {
@@ -143,7 +185,7 @@ class ChatActions {
       );
       return;
     }
-    final text = _copyTextForMessage(message);
+    final text = copyTextForMessage(message);
     if (text.isNotEmpty) {
       await _clipboardCopies.copyText(isCurrent: sameSession,
           write: () => services.Clipboard.setData(services.ClipboardData(text: text)));

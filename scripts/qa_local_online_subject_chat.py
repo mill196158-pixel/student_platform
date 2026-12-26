@@ -1,7 +1,7 @@
 """Run real subject, team history, file-origin and restart journeys using local Supabase.
 
 Usage: python scripts/qa_local_online_subject_chat.py --fresh --file-origin
-Use --push-same, --switch, --ui-paging, --ui-search, --paging, --restart, --ack-crash,
+Use --push-same, --switch, --ui-paging, --ui-search, --ui-student, --paging, --restart, --ack-crash,
 --clean-device, --drafts or --events for the other journeys. Add --online-restart-probe
 to --restart on Windows to hold the server page during a third process launch. Accepts an existing local QA config
 instead of --fresh. Fresh accounts lease missing local chat RPCs for send/list
@@ -142,7 +142,7 @@ def run_fresh(args):
             recipientId=uid, login=login, email=email, password=password,
             peerId=peer, peerEmail=peer_email, peerPassword=peer_password,
             anonKey=status["ANON_KEY"], port=55321)), encoding="utf-8")
-        if set(args) & {"--switch", "--ui-paging", "--ui-search", "--paging", "--ack", "--ack-crash", "--events"}:
+        if set(args) & {"--switch", "--ui-paging", "--ui-search", "--ui-student", "--paging", "--ack", "--ack-crash", "--events"}:
             from qa_local_dm_messages import chat_journey_rpcs, dm_schema, value
             stack.enter_context(chat_journey_rpcs())
             if "--events" in args and value("""
@@ -175,6 +175,21 @@ def main():
     events = "--events" in sys.argv[2:]
     restart = "--clean-device" in sys.argv[2:] or "--restart" in sys.argv[2:] or "--ack" in sys.argv[2:] or "--ack-crash" in sys.argv[2:] or "--drafts" in sys.argv[2:] or events
     paging = "--paging" in sys.argv[2:]
+    student = "--ui-student" in sys.argv[2:]
+    if student:
+        if (sys.argv[2:] != ["--ui-student"] or identity == peer or
+                settings["port"] != 55321 or not settings["login"].startswith("e2e_subject_")):
+            raise ValueError("Use --fresh --ui-student with a disposable local fixture")
+        from qa_local_dm_messages import value
+        local_pair = value(f"""select count(*) from public.users u
+            join auth.users a on a.id = u.id and a.email = u.login || '@student.local'
+            where (u.id = '{identity}' and u.login ~ '^e2e_subject_student_[0-9a-f]{{10}}$')
+               or (u.id = '{peer}' and u.login ~ '^e2e_subject_peer_[0-9a-f]{{10}}$');""")
+        if local_pair != "2":
+            raise ValueError("Both accounts must be local disposable subject students")
+        ids.update(uiStudent=True, firstQuestion=str(uuid4()), lastQuestion=str(uuid4()),
+                   forwarded=str(uuid4()), question="В какой аудитории?",
+                   answer="Вторая пара\nКорпус Б, 405")
     file_origin = any(flag in sys.argv[2:] for flag in ("--file-origin", "--switch", "--ui-paging", "--ui-search")) or restart or paging
     if file_origin:
         ids.update({key: str(uuid4()) for key in ("file", "loose", "older", "unavailable")})
@@ -231,6 +246,21 @@ def main():
           insert into messages(id,chat_id,author_id,content,body,msg_type,type) values('{message}','{chat}','{identity}','{body}','{body}','text','text');
           commit;
         """)
+        if student:
+            forwarded = '__FG__:' + json.dumps({
+                "fg": 1, "from": str(uuid4()), "caption": "Семинар",
+                "items": [{"id": str(uuid4()), "a": "QA", "x": "Захватите тетрадь"}],
+            }, ensure_ascii=False)
+            sql(f"""
+              begin;
+              insert into team_members(team_id,user_id) values('{team}','{peer}');
+              insert into chat_members(chat_id,user_id) values('{chat}','{peer}') on conflict do nothing;
+              insert into messages(id,chat_id,author_id,content,body,msg_type,type,created_at) values
+                ('{ids['firstQuestion']}','{chat}','{peer}','{ids['question']}','{ids['question']}','text','text',now()-interval '3 minutes'),
+                ('{ids['lastQuestion']}','{chat}','{peer}','{ids['question']}','{ids['question']}','text','text',now()-interval '2 minutes'),
+                ('{ids['forwarded']}','{chat}','{peer}','{forwarded}','{forwarded}','text','text',now()-interval '1 minute');
+              commit;
+            """)
         if file_origin:
             times = "now()-interval '1 day'" if paging else "now()-interval '1 day'+i*interval '1 second'"
             sql(f"""
@@ -267,6 +297,23 @@ def main():
         # Match the test session's issuer on every path, including the UI-only runs.
         flutter_test = [flutter, "test", "--no-pub", "--reporter=expanded",
                         "--dart-define=SUPABASE_URL=http://127.0.0.1:55321"]
+        if student:
+            result = subprocess.call([*flutter_test, "test/online_subject_chat_local_test.dart"],
+                                     cwd=ROOT, env=env)
+            if result:
+                return result
+            # Windows pipes can expand LF in a SQL literal to CRLF. Compare
+            # the actual UTF-8 bytes, including the student's exact line break.
+            answer_hex = ids["answer"].encode("utf-8").hex()
+            counts = value(f"""select count(*),
+                count(*) filter (where author_id='{peer}'),
+                count(*) filter (where author_id='{identity}' and encode(convert_to(body,'UTF8'),'hex')='{answer_hex}' and reply_to_id='{ids['lastQuestion']}'),
+                count(*) filter (where author_id='{identity}' and encode(convert_to(body,'UTF8'),'hex')='{answer_hex}' and reply_to_id is null)
+                from messages where chat_id='{chat}';""")
+            if counts != '6|3|1|1':
+                raise AssertionError(f"Unexpected subject message counts: {counts}")
+            print("PASS PostgreSQL confirmed six rows, three peer originals, one reply to the exact later question and one standalone duplicate", flush=True)
+            return 0
         if paging:
             return subprocess.call([*flutter_test,
                 "test/ordinary_team_paging_local_test.dart"], cwd=ROOT, env=env)
@@ -343,6 +390,15 @@ def main():
                                cwd=ROOT, env=env)
     finally:
         # Exact generated UUIDs only. Existing QA users and their other fixtures stay intact.
+        if student:
+            sql(f"""begin;
+              delete from notification_outbox where app_notification_id in
+                (select id from app_notifications where data->>'chat_id'='{chat}');
+              delete from app_notifications where data->>'chat_id'='{chat}';
+              delete from messages where chat_id='{chat}' and author_id in ('{identity}','{peer}');
+              delete from chat_members where chat_id='{chat}' and user_id='{peer}';
+              delete from team_members where team_id='{team}' and user_id='{peer}';
+              commit;""")
         if restart:
             sql(f"delete from teams where id in ('{ids['emptyTeam']}','{ids['coldTeam']}') and group_id='{group}';")
         if file_origin:

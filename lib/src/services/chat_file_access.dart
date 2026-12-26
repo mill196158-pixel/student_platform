@@ -245,6 +245,14 @@ class ChatFileAccess {
   static Object? _logoutFenceOwner;
   static final _resolving = InflightOnly<
       (String, String, int, String, SupabaseClient, int), String>();
+  static final _contactChecks = InflightOnly<(SupabaseClient, int), bool>();
+  static (SupabaseClient, Future<bool> Function())? _contact;
+
+  /// The probe can delay dispatch while offline. It never authorizes a file.
+  static void bindServerContact(SupabaseClient client, Future<bool> Function() probe) {
+    _contactChecks.clear();
+    _contact = (client, probe);
+  }
   static final _leaseClock = Stopwatch()..start();
   static final _leases = LinkedHashMap<
       (String, String, int, String, SupabaseClient), (String, int)>();
@@ -1024,9 +1032,28 @@ class ChatFileAccess {
             current() &&
             sid != null &&
             (_liveChecks['$uid:${keyFor(url)}'] ?? 0) == 0) {
+          final pending = _pendingFile(file);
+          final grant = _receiptFile(file);
+          // A fresh v1 confirmation of this process's exact prior receipt
+          // needs a single atomic rename. Avoid a crash window with both
+          // a new grant and an ambiguous pending marker on disk.
+          if (_pendingTickets[pending.path] == sid &&
+              !isAccessRevoked(url) &&
+              await FileSystemEntity.type(pending.path, followLinks: false) ==
+                  FileSystemEntityType.file &&
+              await FileSystemEntity.type(grant.path, followLinks: false) ==
+                  FileSystemEntityType.notFound &&
+              await _hasReceipt(file, sid) &&
+              _pendingTickets[pending.path] == sid &&
+              current() && !isAccessRevoked(url) &&
+              (_liveChecks['$uid:${keyFor(url)}'] ?? 0) == 0) {
+            await pending.rename(grant.path);
+            _pendingTickets.remove(pending.path);
+            return;
+          }
+          if (!current() || (_liveChecks['$uid:${keyFor(url)}'] ?? 0) != 0) return;
           await _writeReceipt(file, sid);
           if (!current()) return;
-          final pending = _pendingFile(file);
           // A timed-out older request may still return a denial. Keep the
           // write-ahead fence until every earlier request has completed.
           if ((_liveChecks['$uid:${keyFor(url)}'] ?? 0) == 0) {
@@ -1259,17 +1286,24 @@ class ChatFileAccess {
       int started) async {
     late final FunctionResponse response;
     var timedOut = false;
+    bool stillCurrent() =>
+        identical(client, Supabase.instance.client) &&
+        uid == userId &&
+        epoch == generation &&
+        token == _currentAccessToken() &&
+        (_revisions[id] ?? 0) == revision;
+    final sid = _sessionId(client.auth.currentSession);
+    final contact = _contact;
+    // Keep an existing receipt intact while the transport is unreachable.
+    // This probe carries no file identifier and cannot return a file denial.
+    // Never promote an ambiguous pending marker, even when the probe fails.
+    if (contact != null && identical(contact.$1, client) &&
+        await _receiptAvailable(url, uid, sid, stillCurrent)) {
+      final online = await _contactChecks.run((client, epoch), contact.$2);
+      if (!stillCurrent()) throw ChatFileSessionChanged();
+      if (!online) throw const SocketException('Нет связи с сервером.');
+    }
     try {
-      await _beginRevalidation(
-          url,
-          uid,
-          _sessionId(client.auth.currentSession),
-          () =>
-              identical(client, Supabase.instance.client) &&
-              uid == userId &&
-              epoch == generation &&
-              token == _currentAccessToken() &&
-              (_revisions[id] ?? 0) == revision);
       final protection = mediaProtection;
       if (_accessFenceRequired && (protection == null || !_mediaOwnerCurrent(protection))) {
         throw const MediaProtectionUnavailable();
@@ -1280,6 +1314,13 @@ class ChatFileAccess {
             !identical(mediaProtection, protection) || !_mediaOwnerCurrent(protection)) {
           throw const MediaProtectionUnavailable();
         }
+      }
+      // Only cross the write-ahead barrier after local recovery and contact.
+      // A request that can deny access must always be preceded by this write.
+      await _beginRevalidation(url, uid, sid, stillCurrent);
+      if (!stillCurrent()) throw ChatFileSessionChanged();
+      if (!identical(mediaProtection, protection)) {
+        throw const MediaProtectionUnavailable();
       }
       PinnedAccessFence? archiveFence;
       String? archiveToken;
@@ -1466,12 +1507,6 @@ class ChatFileAccess {
       if (!_qaContentEpochEnabled) accessChanges.value++;
       return result;
     }
-    bool stillCurrent() =>
-        identical(client, Supabase.instance.client) &&
-        uid == userId &&
-        epoch == generation &&
-        token == _currentAccessToken() &&
-        (_revisions[id] ?? 0) == revision;
     // A fresh successful check may restore a previously denied local copy.
     try {
       await _recordAuthorizedCopy(

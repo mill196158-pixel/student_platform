@@ -5,6 +5,9 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:student_platform/src/ui/learning/state/team_cubit.dart';
+import 'package:student_platform/src/ui/learning/models/message.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/actions/chat_actions.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_bar.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/search/inline_search_bar.dart';
 import 'package:flutter/services.dart';
 import 'package:student_platform/src/services/push/push_navigation.dart';
@@ -88,13 +91,342 @@ class _LocalTransport extends http.BaseClient {
 
 class _RealSockets extends HttpOverrides {}
 
+Future<void> _studentJourney(
+  WidgetTester tester,
+  SupabaseClient client,
+  Map ids,
+  String owner,
+  String peer,
+  String body,
+  Future<void> Function(Finder) waitFor,
+) async {
+  final chat = ids['chat'] as String;
+  final first = ids['firstQuestion'] as String;
+  final last = ids['lastQuestion'] as String;
+  final forwarded = ids['forwarded'] as String;
+  final question = ids['question'] as String;
+  final answer = ids['answer'] as String;
+  final composer = find.byType(ChatComposerBar);
+  final field = find.descendant(of: composer, matching: find.byType(TextField));
+  final search = find.byType(InlineSearchBar);
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final clipboard = <String>[];
+  messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+    if (call.method == 'Clipboard.setData') {
+      clipboard.add((call.arguments as Map)['text'] as String);
+    }
+    return null;
+  });
+  addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+  TeamCubit cubit() => tester.element(composer).read<TeamCubit>();
+  ChatComposerBar editor() => tester.widget<ChatComposerBar>(composer);
+  Finder row(String id, String text) => find.descendant(
+      of: find.byKey(ValueKey('message-$id')),
+      matching: find.textContaining(text, findRichText: true));
+  Finder tab(String name) =>
+      find.descendant(of: find.byType(TabBar), matching: find.text(name));
+  Future<void> tap(Finder target) async {
+    final visible = target.hitTestable();
+    await waitFor(visible);
+    await tester.tap(visible.first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+  }
+
+  Future<void> toggleSelection(String id, String text) async {
+    // In selection mode the full row is interactive, its Text is inside
+    // IgnorePointer. Tap the visible text position in the row.
+    final target = row(id, text);
+    await waitFor(target);
+    await tester.ensureVisible(target.first);
+    await tester.pump();
+    await tester.tapAt(tester.getCenter(target.first));
+    await tester.pump(const Duration(milliseconds: 350));
+  }
+
+  Future<void> press(String id, String text, String action) async {
+    final target = row(id, text);
+    await waitFor(target);
+    await tester.ensureVisible(target.first);
+    await waitFor(target.hitTestable());
+    await tester.longPress(target.hitTestable().first);
+    await tester.pump(const Duration(milliseconds: 350));
+    await tap(find.text(action));
+  }
+
+  Future<void> filesAndBack() async {
+    await tap(tab('Файлы'));
+    await waitFor(find.byWidgetPredicate((w) => w is FilesTab && w.isActive));
+    await tap(tab('Чат'));
+    await waitFor(field);
+  }
+
+  Future<List<Map<String, dynamic>>> history() async =>
+      (await tester.runAsync(() => client
+          .from('messages')
+          .select('id,author_id,body,reply_to_id')
+          .eq('chat_id', chat)
+          .order('created_at', ascending: true)))!;
+
+  Future<void> sent(int count) async {
+    for (var i = 0; i < 180; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pump(const Duration(milliseconds: 35));
+      final rows = cubit().state.chat.where((m) => m.text == answer);
+      if (editor().controller.text.isEmpty &&
+          rows.length == count &&
+          rows.every((m) => !m.isLocal && !m.isSending && !m.isFailed)) break;
+    }
+    expect(editor().controller.text, isEmpty);
+    expect(editor().replyTo, isNull);
+    final visible = cubit().state.chat.where((m) => m.text == answer).toList();
+    expect(visible, hasLength(count));
+    final committed =
+        (await history()).where((m) => m['body'] == answer).toList();
+    expect(committed, hasLength(count));
+    expect(committed.map((m) => m['id']).toSet(),
+        visible.map((m) => m.id).toSet());
+    expect(committed.every((m) => m['author_id'] == owner), isTrue);
+    expect(
+        committed.map((m) => m['reply_to_id']), [last, if (count == 2) null]);
+    expect(visible.map((m) => m.replyToId), [last, if (count == 2) null]);
+    await waitFor(row(visible.last.id, answer).hitTestable());
+  }
+
+  await waitFor(field);
+  final before = await history();
+  expect(before, hasLength(4));
+  expect(before.last['body'], body);
+  expect(before.where((m) => m['author_id'] == peer).map((m) => m['id']),
+      [first, last, forwarded]);
+  await tap(find.byTooltip('Ещё'));
+  await waitFor(find.text('Поиск по чату'));
+  await tester.ensureVisible(find.text('Поиск по чату'));
+  await tap(find.text('Поиск по чату'));
+  final query = find.descendant(of: search, matching: find.byType(TextField));
+  await waitFor(query);
+  await tester.enterText(query, question);
+  await waitFor(find.text('1/2'));
+  expect(
+      tester.widget<InlineSearchBar>(search).controller.currentTargetId, last);
+  await tap(find.descendant(of: search, matching: find.byTooltip('Вперёд')));
+  await waitFor(find.text('2/2'));
+  expect(
+      tester.widget<InlineSearchBar>(search).controller.currentTargetId, first);
+  await waitFor(row(first, question).hitTestable());
+  print(
+      'PASS SUBJECT 01 two identical questions navigated by ID, later to earlier');
+
+  await filesAndBack();
+  await waitFor(find.text('2/2'));
+  expect(tester.widget<TextField>(query).controller!.text, question);
+  expect(
+      tester.widget<InlineSearchBar>(search).controller.currentTargetId, first);
+  await waitFor(row(first, question).hitTestable());
+  await tap(find.descendant(of: search, matching: find.byTooltip('Закрыть')));
+  expect(search, findsNothing);
+  print(
+      'PASS SUBJECT 02 Files round-trip kept both search text and the older result');
+
+  await tester.enterText(field, answer);
+  await tester.pump(const Duration(milliseconds: 400));
+  await press(first, question, 'Ответить');
+  expect(editor().replyTo?.id, first);
+  await filesAndBack();
+  expect(editor().controller.text, answer);
+  expect(editor().replyTo?.id, first);
+  expect(editor().focusNode.hasFocus, isFalse);
+  print(
+      'PASS SUBJECT 03 leaving focused multiline draft for Files retained exact quote and draft');
+
+  await tap(find.descendant(of: composer, matching: find.byIcon(Icons.close)));
+  expect(editor().replyTo, isNull);
+  expect(editor().controller.text, answer);
+  expect(await history(), before);
+  print(
+      'PASS SUBJECT 04 cancelling a quote left the draft, with no database writes');
+
+  await press(last, question, 'Ответить');
+  expect(editor().replyTo?.id, last);
+  await tap(find.byTooltip('Отправить'));
+  await sent(1);
+  print(
+      'PASS SUBJECT 05 changed reply to identical later question and sent once, exact reply_to_id');
+
+  final mine = cubit().state.chat.singleWhere((m) => m.text == answer).id;
+  await press(mine, answer, 'Выбрать');
+  await waitFor(find.text('Выбрано 1'));
+  await toggleSelection(mine, answer);
+  await waitFor(field);
+  expect(find.text('Копировать'), findsNothing);
+  expect(clipboard, isEmpty);
+  print(
+      'PASS SUBJECT 06 deselecting the final item restored typing without copying');
+
+  await press(mine, answer, 'Выбрать');
+  await waitFor(find.text('Выбрано 1'));
+  await toggleSelection(forwarded, 'Захватите тетрадь');
+  await waitFor(find.text('Выбрано 2'));
+  final preserved = await history();
+  await tap(find.text('Удалить'));
+  await waitFor(find.text('Будет удалено 1 из 2. Остальные нельзя удалить.'));
+  await tap(find.text('Отмена'));
+  await waitFor(find.text('Выбрано 2'));
+  expect(await history(), preserved);
+  print(
+      'PASS SUBJECT 07 mixed delete only offered my row, cancellation retained both');
+
+  await tap(find.text('Копировать'));
+  await waitFor(find.text('Скопировано'));
+  expect(clipboard, ['Семинар\nЗахватите тетрадь\n\n$answer']);
+  expect(await history(), preserved);
+  await tester.binding.handlePopRoute();
+  await waitFor(field);
+  print(
+      'PASS SUBJECT 08 reversed multi-copy ordered visible text, omitted forward metadata');
+
+  await tester.enterText(field, answer);
+  await tester.pump();
+  await tap(find.byTooltip('Отправить'));
+  await sent(2);
+  print(
+      'PASS SUBJECT 09 deliberately resent identical text without attaching stale quote');
+
+  await tester.binding.handlePopRoute();
+  await waitFor(find.text('Информация о предмете'));
+  await tap(find.text('Чат'));
+  await waitFor(find.byType(TeamDetailsScreen));
+  await waitFor(field);
+  await waitFor(find.byKey(ValueKey('message-$mine')));
+  expect(cubit().state.team.id, ids['team']);
+  expect(cubit().state.chat.map((m) => m.chatId).toSet(), {chat});
+  expect(cubit().state.chat.map((m) => m.id).toSet(), hasLength(6));
+  expect(cubit().state.chat, hasLength(6));
+  await sent(2);
+  print(
+      'PASS SUBJECT 10 reentry via materials restored both distinct sends, blank editor and no duplicates');
+}
+
 void main() {
   final configFile = Platform.environment['STUDENT_MATERIALS_LOCAL_CONFIG'];
   final manifestFile = Platform.environment['STUDENT_MATERIALS_LOCAL_MANIFEST'];
   if (configFile != null && manifestFile != null) {
-    LiveTestWidgetsFlutterBinding().framePolicy =
-        LiveTestWidgetsFlutterBindingFramePolicy.onlyPumps;
+    // Preserve Navigator's pointer cancellation when a menu opens mid-hold.
+    LiveTestWidgetsFlutterBinding()
+      ..framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.onlyPumps
+      ..shouldPropagateDevicePointerEvents = true;
   }
+  test('copy keeps nested forward text without transport keys or file URLs',
+      () {
+    String forward(String caption, String text) => '__FG__:${jsonEncode({
+              'fg': 1,
+              'from': 'source-id',
+              'caption': caption,
+              'items': [
+                {
+                  'id': 'message-id',
+                  'x': text,
+                  'f': [
+                    {'url': 'https://example.invalid/private'}
+                  ]
+                },
+              ],
+            })}';
+    final note = Message(
+        id: 'note',
+        chatId: 'chat',
+        authorId: 'author',
+        authorName: 'QA',
+        authorLogin: 'qa',
+        at: DateTime.utc(2026),
+        text: forward('К зачёту', forward('Семинар', 'Захватите тетрадь')));
+    expect(ChatActions.copyTextForMessage(note),
+        'К зачёту\nСеминар\nЗахватите тетрадь');
+    expect(
+        ChatActions.copyTextForMessage(
+            note.copyWith(text: '__FG__:{"from":"invalid"')),
+        isEmpty);
+    expect(
+        ChatActions.copyTextForMessage(
+            note.copyWith(text: '  Вторая пара\nКорпус Б  ')),
+        'Вторая пара\nКорпус Б');
+  });
+  test('copy a server forward without exposing its serialized body', () {
+    final note = Message.fromJson({
+      'msg_type': 'forward',
+      'body': jsonEncode({
+        'from_chat_id': 'internal-source',
+        'items': [
+          {
+            'text': 'Принесите чертёж',
+            'attachments': [
+              {'name': 'Схема.dwg', 'url': 'https://example.invalid/private'}
+            ],
+          },
+          {'text': 'На следующую пару', 'attachments': []},
+        ],
+      }),
+    });
+    expect(note.forward?.items, hasLength(2));
+    expect(ChatActions.copyTextForMessage(note),
+        'Принесите чертёж\nНа следующую пару');
+  });
+  const rejected = '{"from_chat_id":"internal","items":[{"text":"Ответ"}]}';
+  Message serverForward(String body) =>
+      Message.fromJson({'msg_type': 'forward', 'body': body});
+  test('copy rejects a missing or oversized server payload', () {
+    for (final body in [
+      rejected,
+      jsonEncode({
+        'from_chat_id': 'private',
+        'items': List.filled(31, {'text': 'Скрыто', 'attachments': []}),
+      }),
+      '{"forward":{"from_chat_id":"internal","items":[',
+    ]) {
+      final message = serverForward(body);
+      expect(message.forward, isNull);
+      expect(ChatActions.copyTextForMessage(message), isEmpty);
+    }
+  });
+  test('copy drops transport JSON inside a group forward without losing adjacent text', () {
+    final wire = '__FG__:${jsonEncode({
+      'fg': 1,
+      'caption': 'Лекция',
+      'items': [
+        {'x': rejected},
+        {'x': jsonEncode({'forward': jsonDecode(rejected)})},
+        {'x': 'Дополнение'},
+      ],
+    })}';
+    final message = Message.fromJson({'msg_type': 'text', 'body': wire});
+    expect(ChatActions.copyTextForMessage(message), 'Лекция\nДополнение');
+  });
+  test('copy drops transport JSON nested inside typed items', () {
+    final message = serverForward(jsonEncode({
+      'from_chat_id': 'source',
+      'items': [
+        {'text': 'Задание', 'attachments': []},
+        {'text': rejected, 'attachments': []},
+        {'text': '{"fg":1,"from":"source","items":[]}', 'attachments': []},
+      ],
+    }));
+    expect(message.forward?.items, hasLength(3));
+    expect(ChatActions.copyTextForMessage(message), 'Задание');
+  });
+  test('copy preserves ordinary JSON code sent by students', () {
+    const code = '{"forward":true, "items":[{"text":"Ответ"}], "page":3}';
+    final message = Message.fromJson({'msg_type': 'text', 'body': code});
+    expect(ChatActions.copyTextForMessage(message), code);
+    final forwarded = serverForward(jsonEncode({
+      'from_chat_id': 'source',
+      'items': [{'text': code, 'attachments': []}],
+    }));
+    expect(ChatActions.copyTextForMessage(forwarded), code);
+  });
   testWidgets('online subject opens its real team chat and returns from Files',
       (tester) async {
     final config = jsonDecode(File(configFile!).readAsStringSync()) as Map;
@@ -196,6 +528,14 @@ void main() {
     await tester.tap(action.first);
     await waitFor(find.byType(TeamDetailsScreen));
     await waitFor(find.text(body));
+    if (ids['uiStudent'] == true) {
+      await _studentJourney(tester, client, ids, config['recipientId'] as String,
+          config['peerId'] as String, body, waitFor);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await Supabase.instance.dispose().timeout(const Duration(seconds: 12));
+      return;
+    }
     if (ids['pushSame'] == true) {
       PushNavigation.markReady();
       final current = tester.element(find.text(body).first);

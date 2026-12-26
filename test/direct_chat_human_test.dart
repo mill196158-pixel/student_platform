@@ -119,6 +119,17 @@ class _Chat extends Fake implements IChatService {
   }
 }
 
+class _LiveChat extends _Chat {
+  final pages = StreamController<ChatMessagesViewState>.broadcast();
+  @override
+  Stream<ChatMessagesViewState> watchMessagesState() => pages.stream;
+
+  void replacePage(List<Message> page) {
+    pages.add(ChatMessagesViewState(
+        phase: ChatMessagesLoadPhase.ready, messages: page, hasSnapshot: true));
+  }
+}
+
 Future<void> _open(WidgetTester tester, _Chat service) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(375, 812);
@@ -241,6 +252,94 @@ Future<void> _verifyDraft(WidgetTester t, _Chat service) async {
 }
 
 void main() {
+  for (final editing in [false, true]) {
+    testWidgets(
+        'a new DM quote survives stale and shorter pages, editing=$editing',
+        (t) async {
+      final service = _LiveChat();
+      addTearDown(service.pages.close);
+      await _open(t, service);
+      if (editing) {
+        await _editWithDraft(t);
+      } else {
+        await _menu(t, _peer, 'Ответить');
+        await t.enterText(_field, _draft);
+      }
+      final original = service.currentMessages.last;
+      final revised = original.copyWith(
+          text: 'Теперь в 812-й',
+          editedAt: original.at.add(const Duration(seconds: 5)));
+      service.replacePage([service.currentMessages.first, revised]);
+      await t.pumpAndSettle();
+      if (!editing) expect(_bar(t).replyTo?.text, revised.text);
+      service.replacePage(service.currentMessages);
+      await t.pumpAndSettle();
+      service.replacePage([service.currentMessages.first]);
+      await t.pumpAndSettle();
+      if (editing) {
+        await t.tap(find.byTooltip('Отменить редактирование'));
+        await t.pumpAndSettle();
+      }
+      expect(_bar(t).replyTo?.text, revised.text);
+      await _verifyDraft(t, service);
+      final disk = await AccountDraftStore()
+          .read(SupabaseConfig.url, _uid, service.chatId, () => true);
+      expect(Message.fromJson(Map<String, dynamic>.from(disk!['reply'])).text,
+          revised.text);
+    });
+  }
+
+  for (final slide in [false, true]) {
+    testWidgets(
+        slide
+            ? 'slide within the held message menu to Reply and release once'
+            : 'release a held message under the menu without picking an action',
+        (t) async {
+      final service = _Chat();
+      final own = service.currentMessages.first;
+      for (var i = -12; i <= 12; i++) {
+        if (i == 0) continue;
+        service.currentMessages.add(own.copyWith(
+            id: 'other-$i',
+            text: 'Уточнение $i',
+            at: own.at.add(Duration(seconds: i))));
+      }
+      await _open(t, service);
+      t.view.physicalSize = const Size(320, 568);
+      await t.pumpAndSettle();
+      final target = find.text(_mine, skipOffstage: false);
+      await Scrollable.ensureVisible(t.element(target), alignment: .55);
+      await t.pumpAndSettle();
+      final down = t.getCenter(target.hitTestable());
+      final gesture = await t.startGesture(down);
+      await t.pump(const Duration(milliseconds: 650));
+      await t.pumpAndSettle();
+      final reply = find.text('Ответить');
+      expect(down.dy, greaterThan(t.getCenter(reply).dy));
+      expect(down.dy, lessThan(t.getCenter(find.text('Выбрать')).dy));
+      await gesture.up();
+      await t.pumpAndSettle();
+      expect(reply.hitTestable(), findsOneWidget,
+          reason: 'Opening the menu alone must not execute a command');
+      if (slide) {
+        final slideGesture =
+            await t.startGesture(t.getCenter(find.text('Изменить')));
+        await slideGesture.moveTo(t.getCenter(reply));
+        await t.pump();
+        await slideGesture.up();
+      } else {
+        await t.tap(reply);
+      }
+      await t.pumpAndSettle();
+      expect(reply, findsNothing);
+      expect(find.text('Редактирование'), findsNothing);
+      expect(_bar(t).replyTo?.id, 'own');
+      expect(service.sent, isEmpty);
+      expect(service.edits, isEmpty);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   for (final leave in [true, false]) {
     testWidgets(
         leave

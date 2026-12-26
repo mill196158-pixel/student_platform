@@ -13,6 +13,8 @@ import 'package:student_platform/src/core/auth_session_scope_host.dart';
 import 'package:student_platform/src/config/supabase_config.dart';
 import 'package:student_platform/src/themes/themes.dart';
 import 'package:student_platform/src/ui/chats/core/chat_message_cache_store.dart';
+import 'package:student_platform/src/ui/chats/core/dm_composer_bar.dart';
+import 'package:student_platform/src/ui/chats/forward/forward_outbox_host.dart';
 import 'package:student_platform/src/ui/chats/data/dm_api.dart';
 import 'package:student_platform/src/ui/chats/direct_chat_screen.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/messages/chat_message_list.dart';
@@ -35,6 +37,7 @@ class _LocalTransport extends http.BaseClient {
   int sends = 0;
   final historyCursors = <String>[];
   bool offlineSend = false;
+  bool offlineEdit = false;
   bool disconnected = false;
   bool loseAcknowledgement = false;
   var offlineAttempt = Completer<void>();
@@ -45,6 +48,9 @@ class _LocalTransport extends http.BaseClient {
     if (request.url.origin != _origin)
       throw StateError('Local test service required');
     if (disconnected) throw const SocketException('Student is offline');
+    if (offlineEdit && request.url.path.endsWith('/rpc/edit_own_message')) {
+      throw const SocketException('Test edit interrupted');
+    }
     if (request is http.Request && request.url.path.endsWith('/rpc/get_chat_messages_page')) {
       final cursor = (jsonDecode(request.body) as Map)['p_before_id'];
       if (cursor is String) historyCursors.add(cursor);
@@ -86,8 +92,12 @@ class _LocalTransport extends http.BaseClient {
 void main() {
   final configs = Platform.environment['STUDENT_ORDINARY_DM_CONFIGS'];
   if (configs != null) {
-    LiveTestWidgetsFlutterBinding().framePolicy =
-        LiveTestWidgetsFlutterBindingFramePolicy.onlyPumps;
+    // The Navigator cancels the original pointer when a long-press opens a
+    // menu. LiveTestWidgetsFlutterBinding otherwise drops that framework
+    // cancellation, leaving the next hold on the same message unrecognised.
+    LiveTestWidgetsFlutterBinding()
+      ..framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.onlyPumps
+      ..shouldPropagateDevicePointerEvents = true;
   }
   testWidgets(
       'two students exchange, quote and edit a direct message through the composer',
@@ -180,19 +190,21 @@ void main() {
 
         tester.binding
             .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final human = Platform.environment['STUDENT_DM_HUMAN'] == '1';
+        final app = MaterialApp(
+            theme: AppTheme.light().data,
+            home: Scaffold(
+                body: Builder(
+                    builder: (context) => TextButton(
+                        onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                                builder: (_) => DirectChatScreen(
+                                    peerId: peerId,
+                                    peerName: 'Тестовый собеседник',
+                                    initialChatId: chat))),
+                        child: const Text('Переписка')))));
         await tester.pumpWidget(AuthSessionScopeHost(
-            child: MaterialApp(
-                theme: AppTheme.light().data,
-                home: Scaffold(
-                    body: Builder(
-                        builder: (context) => TextButton(
-                            onPressed: () => Navigator.of(context).push(
-                                MaterialPageRoute<void>(
-                                    builder: (_) => DirectChatScreen(
-                                        peerId: peerId,
-                                        peerName: 'Тестовый собеседник',
-                                        initialChatId: chat))),
-                            child: const Text('Переписка')))))));
+            child: human ? ForwardOutboxHost(child: app) : app));
         final field = find.byType(EditableText);
         final send = find.byTooltip('Отправить');
         Future<void> open() async {
@@ -225,16 +237,26 @@ void main() {
         }
 
         Future<void> action(String messageId, String text, String name) async {
-          final row = find.byKey(ValueKey('message-$messageId'));
-          final bubble = find.descendant(of: row, matching: find.text(text));
+          final row =
+              find.byKey(ValueKey('message-$messageId'), skipOffstage: false);
+          final bubble = find.descendant(
+              of: row,
+              matching: find.text(text, skipOffstage: false),
+              skipOffstage: false);
           await until(() => bubble.evaluate().isNotEmpty,
               'The confirmed message did not render');
           await tester.ensureVisible(bubble);
-          await tester.longPress(bubble);
+          await tester.pump();
+          await tester.longPress(bubble.hitTestable());
           await until(() => find.text(name).hitTestable().evaluate().isNotEmpty,
               'Message action missing: $name');
           await tester.tap(find.text(name).hitTestable().last);
+          await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
+          if (human) {
+            await until(() => find.text('Ответить').evaluate().isEmpty,
+                'The menu did not dismiss after $name');
+          }
         }
 
         if (Platform.environment['STUDENT_DM_HISTORY'] == '1') {
@@ -327,6 +349,282 @@ void main() {
           return text;
         }
 
+        if (human) {
+          transport.releaseFirst.complete();
+          final composer = find.byType(DmComposerBar);
+          DmComposerBar bar() => tester.widget<DmComposerBar>(composer);
+          ChatMessageList history() =>
+              tester.widget<ChatMessageList>(find.byType(ChatMessageList));
+          Finder row(String id) =>
+              find.byKey(ValueKey('message-$id'), skipOffstage: false);
+          Finder rowText(String id, String text) => find.descendant(
+              of: row(id),
+              matching: find.text(text, skipOffstage: false),
+              skipOffstage: false);
+          Future<String> idFor(String text) async =>
+              (await page()).singleWhere((r) => r['text'] == text)['id']
+                  as String;
+          Future<void> shown(String id, String text) async {
+            await until(() => row(id).evaluate().isNotEmpty,
+                'Missing server message row');
+            await tester.ensureVisible(row(id));
+            await tester.pump();
+            await until(() => rowText(id, text).evaluate().isNotEmpty,
+                'Expected server revision was not rendered in the message row');
+            await tester.ensureVisible(rowText(id, text));
+            await tester.pump(const Duration(milliseconds: 250));
+            expect(rowText(id, text).hitTestable(), findsOneWidget);
+          }
+
+          Future<void> changeQuestion(String id, String text) async {
+            await peer.rpc('edit_own_message',
+                params: {'p_message_id': id, 'p_text': text});
+            expect(
+                (await page()).singleWhere((r) => r['id'] == id)['text'], text);
+            await until(
+                () =>
+                    history().messages.any((m) => m.id == id && m.text == text),
+                'The other student edited the original but the history stayed stale');
+          }
+
+          Future<void> checkReply(
+              String id, String question, String draft) async {
+            await until(
+                () => bar().replyTo?.id == id && bar().controller.text == draft,
+                'The unsent reply was not retained');
+            expect(find.descendant(of: composer, matching: find.text(question)),
+                findsOneWidget,
+                reason:
+                    'The visible reply must use the current version of the parent');
+          }
+
+          Future<String> confirm(String text, String? parent) async {
+            expect(bar().controller.text, text);
+            await tester.pump(const Duration(milliseconds: 120));
+            await tester.tap(send.hitTestable());
+            await until(
+                () async => (await page()).any(
+                    (r) => r['text'] == text && r['reply_to_id'] == parent),
+                'Reply was not delivered');
+            final saved = (await page()).singleWhere(
+                (r) => r['text'] == text && r['reply_to_id'] == parent);
+            expect(saved['author_id'], me.auth.currentUser!.id);
+            final id = saved['id'] as String;
+            await shown(id, text);
+            await until(
+                () => !bar().isSending, 'The confirmed send did not finish');
+            expect(bar().replyTo, isNull);
+            expect(bar().controller.text, isEmpty);
+            return id;
+          }
+
+          Future<void> back() async {
+            await tester.binding.handlePopRoute();
+            await tester.pump(const Duration(milliseconds: 450));
+          }
+
+          final oldId = await idFor(duringJoin);
+          var question = await peerWrites('Где встречаемся?', 'place');
+          final questionId = await idFor(question);
+          await shown(questionId, question);
+          final intent = 'Отвечаю на второй вопрос $tag';
+          await action(oldId, duringJoin, 'Ответить');
+          await tester.enterText(field, intent);
+          await checkReply(oldId, duringJoin, intent);
+          await action(questionId, question, 'Ответить');
+          await checkReply(questionId, question, intent);
+          await confirm(intent, questionId);
+          expect(
+              (await page()).where((r) => r['text'] == intent), hasLength(1));
+          debugPrint(
+              'PASS DM-H01 switch the quoted question without losing input');
+
+          final plain = 'Всем привет $tag';
+          await action(oldId, duringJoin, 'Ответить');
+          await tester.enterText(field, plain);
+          await checkReply(oldId, duringJoin, plain);
+          await tester.pump(const Duration(milliseconds: 200));
+          await tester.tap(find
+              .descendant(of: composer, matching: find.byIcon(Icons.close))
+              .hitTestable());
+          await until(
+              () => bar().replyTo == null, 'Dismissed quote stayed attached');
+          final plainId = await confirm(plain, null);
+          debugPrint(
+              'PASS DM-H02 dismiss quote then send as a standalone message');
+
+          final location = 'Хорошо, приду $tag';
+          await action(questionId, question, 'Ответить');
+          await tester.enterText(field, location);
+          question = 'Аудитория 821-А $tag';
+          await changeQuestion(questionId, question);
+          await checkReply(questionId, question, location);
+          await confirm(location, questionId);
+          debugPrint(
+              'PASS DM-H03 peer corrects question while student is composing');
+
+          await tester.tap(find.descendant(
+              of: find.byType(AppBar),
+              matching: find.byIcon(Icons.more_horiz)));
+          await until(
+              () => find
+                  .text('Поиск сообщений')
+                  .hitTestable()
+                  .evaluate()
+                  .isNotEmpty,
+              'Search unavailable');
+          await tester.tap(find.text('Поиск сообщений'));
+          final search = find.byType(InlineSearchBar);
+          final input = find.descendant(of: search, matching: field);
+          await until(() => input.hitTestable().evaluate().isNotEmpty,
+              'No search field');
+          await tester.enterText(input, 'Аудитория 821-А');
+          await until(() => history().search.currentTargetId == questionId,
+              'The first room number was not found');
+          question = 'Аудитория 629-Б $tag';
+          await changeQuestion(questionId, question);
+          await until(
+              () =>
+                  history().search.total.value == 0 &&
+                  history().search.currentTargetId.isEmpty &&
+                  find.text('Не найдено').evaluate().isNotEmpty,
+              'Search kept a superseded room number');
+          await tester.enterText(input, 'Аудитория 629-Б');
+          await until(
+              () =>
+                  history().search.currentTargetId == questionId &&
+                  find.text('1/1').evaluate().isNotEmpty,
+              'Search did not find the corrected room');
+          await back();
+          expect(search, findsNothing);
+          debugPrint(
+              'PASS DM-H04 obsolete search match disappears after a live edit');
+
+          final afterReturn = 'Спрошу после звонка $tag';
+          await action(questionId, question, 'Ответить');
+          await tester.enterText(field, afterReturn);
+          await closeChat();
+          question = 'Встречаемся у деканата $tag';
+          await peer.rpc('edit_own_message',
+              params: {'p_message_id': questionId, 'p_text': question});
+          expect(await idFor(question), questionId);
+          await open();
+          await until(
+              () => history()
+                  .messages
+                  .any((m) => m.id == questionId && m.text == question),
+              'Returned DM history did not pick up the correction made while closed');
+          await shown(questionId, question);
+          await checkReply(questionId, question, afterReturn);
+          await confirm(afterReturn, questionId);
+          debugPrint(
+              'PASS DM-H05 reopen a pending reply after the peer edited its parent');
+
+          final same = 'Да $tag';
+          await action(oldId, duringJoin, 'Ответить');
+          await tester.enterText(field, same);
+          final firstYes = await confirm(same, oldId);
+          await action(questionId, question, 'Ответить');
+          await tester.enterText(field, same);
+          final secondYes = await confirm(same, questionId);
+          expect(firstYes, isNot(secondYes));
+          expect((await page()).where((r) => r['text'] == same), hasLength(2));
+          debugPrint(
+              'PASS DM-H06 identical answers to distinct questions keep two IDs');
+
+          final retained = 'Это ещё не отправлено $tag';
+          await tester.enterText(field, retained);
+          final countBefore = (await page()).length;
+          await action(secondYes, same, 'Выбрать');
+          await tester.tap(find.text('Переслать').hitTestable().last);
+          await until(() => find.text('Переслать в чат').evaluate().isNotEmpty,
+              'Forward picker did not open');
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.tap(find.byTooltip('Отмена').hitTestable().last);
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(find.text('Выбрано 1'), findsOneWidget);
+          await back();
+          expect(bar().controller.text, retained);
+          expect(bar().forwardCount, 0);
+          expect((await page()).length, countBefore);
+          debugPrint(
+              'PASS DM-H07 cancel recipient picker and resume an unsent draft');
+
+          await action(secondYes, same, 'Выбрать');
+          await tester.ensureVisible(rowText(questionId, question));
+          await tester.pump();
+          // In selection mode the row handles taps, not the inner text.
+          await tester.tapAt(tester.getCenter(rowText(questionId, question)));
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(find.text('Выбрано 2'), findsOneWidget);
+          await tester.tap(find.text('Удалить').hitTestable().last);
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(find.text('Будет удалено 1 из 2. Остальные нельзя удалить.'),
+              findsOneWidget);
+          await tester.tap(find.text('Отмена'));
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(find.text('Выбрано 2'), findsOneWidget);
+          await back();
+          expect(bar().controller.text, retained);
+          expect((await page()).map((r) => r['id']),
+              containsAll([secondYes, questionId]));
+          debugPrint(
+              'PASS DM-H08 mixed deletion explains the count and cancel preserves both');
+
+          final revision = 'Всем добрый вечер $tag';
+          await action(plainId, plain, 'Изменить');
+          transport.offlineEdit = true;
+          await type(revision);
+          await until(
+              () => find
+                  .text('Не удалось изменить сообщение')
+                  .evaluate()
+                  .isNotEmpty,
+              'The student did not see that the save failed');
+          expect(await idFor(plain), plainId);
+          expect(bar().controller.text, revision);
+          transport.offlineEdit = false;
+          await until(() => find.byType(SnackBar).evaluate().isEmpty,
+              'Error obscured the retry button');
+          await tester.tap(send.hitTestable());
+          await until(
+              () =>
+                  !bar().isSending &&
+                  find
+                      .byTooltip('Отменить редактирование')
+                      .evaluate()
+                      .isEmpty &&
+                  bar().controller.text == retained,
+              'The corrected message did not save after reconnecting');
+          expect(await idFor(revision), plainId);
+          await shown(plainId, revision);
+          expect(bar().controller.text, retained);
+          expect((await page()).length, countBefore);
+          debugPrint(
+              'PASS DM-H09 retry a failed edit without a duplicate or lost draft');
+
+          await action(questionId, question, 'Ответить');
+          await checkReply(questionId, question, retained);
+          expect(
+              history().canEditMessage!(
+                  history().messages.singleWhere((m) => m.id == plainId)),
+              isTrue,
+              reason: 'A recently edited text remains editable by its author');
+          await action(plainId, revision, 'Изменить');
+          await tester.enterText(field, 'Не сохранять эту правку $tag');
+          question = 'Перенесли на завтра $tag';
+          await changeQuestion(questionId, question);
+          await tester.tap(find.byTooltip('Отменить редактирование'));
+          await tester.pump(const Duration(milliseconds: 350));
+          await checkReply(questionId, question, retained);
+          await confirm(retained, questionId);
+          expect(await idFor(revision), plainId);
+          expect((await page()).length, countBefore + 1);
+          expect(tester.takeException(), isNull);
+          debugPrint(
+              'PASS DM-H10 cancel correction and use the updated suspended reply');
+          return;
+        }
         if (!holdPage) {
           final previousAttempts = socketAttempts;
           allowRealtime = Completer<void>();

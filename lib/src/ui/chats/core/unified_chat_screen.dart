@@ -40,6 +40,7 @@ import 'package:student_platform/src/ui/learning/tabs/chat/widgets.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/search/chat_search_controller.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/search/inline_search_bar.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/chat_dialog_guard.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/current_reply.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/selection_bars.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/composer.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/photo_send_choice.dart';
@@ -772,6 +773,11 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     _draftSaveTimerDm = Timer(const Duration(milliseconds: 300), _saveDraftDm);
   }
 
+  Message? _currentReplyDm(Message? saved) {
+    if (saved == null || saved.chatId != _currentChatIdDm) return saved;
+    return currentChatReply(saved, _visibleHistory.reversed);
+  }
+
   Future<void> _saveDraftDm() async {
     if (_serverUnavailable || (_isDm && !_dmComposerReady)) return;
     if (_currentChatIdDm == null) return;
@@ -793,7 +799,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     _draftWriterDm?.save({
       'text': held?.input.text ?? _ctrl.text,
       'files': filesData,
-      'reply': (held == null ? _replyTo : held.reply)?.toJson(),
+      'reply': _currentReplyDm(held == null ? _replyTo : held.reply)?.toJson(),
     });
   }
 
@@ -1785,7 +1791,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       return;
     }
     final text = selected
-        .map((m) => m.text.trim())
+        .map(ca.ChatActions.copyTextForMessage)
         .where((t) => t.isNotEmpty)
         .join('\n\n');
     if (text.isEmpty) {
@@ -1859,7 +1865,9 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
   bool _canCopySelected(List<Message> selected) {
     if (selected.isEmpty) return false;
-    if (selected.any((m) => m.text.trim().isNotEmpty)) return true;
+    if (selected.any((m) => ca.ChatActions.copyTextForMessage(m).isNotEmpty)) {
+      return true;
+    }
     if (selected.length == 1 &&
         (selected.first.attachments?.isNotEmpty ?? false)) {
       return true;
@@ -2623,6 +2631,25 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
           final loadError = view.showError;
 
           _visibleHistory = list;
+          // A quote may be visible or temporarily held behind the editor.
+          // Capture its latest known revision before the page rolls out.
+          if (_isDm) {
+            final previousReply = _replyTo;
+            final held = _draftBeforeEdit;
+            _replyTo = _currentReplyDm(_replyTo);
+            if (held?.reply != null) {
+              final latest = _currentReplyDm(held!.reply);
+              if (!identical(held.reply, latest)) {
+                _draftBeforeEdit = (input: held.input, reply: latest);
+              }
+            }
+            if (!identical(previousReply, _replyTo) ||
+                !identical(held?.reply, _draftBeforeEdit?.reply)) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && _draftRestored) _forceSaveDraftDm();
+              });
+            }
+          }
           if (_search.isSearching) {
             _search.recompute(list, ChatSearchController.matchesMessage);
           }

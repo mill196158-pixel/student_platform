@@ -4,6 +4,8 @@ Run: python scripts/qa_local_dm_messages.py FIRST.json SECOND.json
 The minimal local fixture borrows chat RPCs for the duration of the test.
 Use --prepared when the DM functions, pair table and Realtime are already installed.
 Use --history to exercise equal-timestamp pagination in the message search.
+Run: python scripts/qa_local_dm_messages.py --human
+This mode creates and removes its own pair of local students.
 """
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -159,7 +161,7 @@ def dm_schema(users):
         """)
 
 
-def run(paths, users, *, hold_page=False, history=False):
+def run(paths, users, *, hold_page=False, history=False, human=False):
     a, b = users
     pair = f"a=least('{a}'::uuid,'{b}'::uuid) and b=greatest('{a}'::uuid,'{b}'::uuid)"
     if value(f"select chat_id from public.dm_pairs where {pair};"):
@@ -167,7 +169,8 @@ def run(paths, users, *, hold_page=False, history=False):
     marker = uuid4().hex
     env = dict(os.environ, STUDENT_ORDINARY_DM_CONFIGS=json.dumps([str(p) for p in paths]),
                STUDENT_DM_MARKER=marker, STUDENT_DM_HOLD_PAGE="1" if hold_page else "0",
-               STUDENT_DM_HISTORY="1" if history else "0")
+               STUDENT_DM_HISTORY="1" if history else "0",
+               STUDENT_DM_HUMAN="1" if human else "0")
     try:
         if history:
             if list(users) != qa_accounts(paths):
@@ -188,9 +191,24 @@ def run(paths, users, *, hold_page=False, history=False):
                        'text',now()-interval '2 days');
               commit;
             """)
-        return subprocess.call(["flutter.bat" if os.name == "nt" else "flutter", "test", "--no-pub",
+        result = subprocess.call(["flutter.bat" if os.name == "nt" else "flutter", "test", "--no-pub",
                                 "--reporter=expanded", "--dart-define=SUPABASE_URL=http://127.0.0.1:55321",
                                 "test/ordinary_dm_messages_local_test.dart"], cwd=ROOT, env=env)
+        if human and not result:
+            counts = value(f"""select count(*),
+                count(*) filter (where m.author_id='{a}'),
+                count(*) filter (where m.author_id='{a}' and parent.author_id='{b}'),
+                count(distinct m.reply_to_id),
+                count(*) filter (where m.author_id='{a}' and m.edited_at is not null),
+                count(*) filter (where m.author_id='{b}' and m.edited_at is not null)
+              from public.messages m
+              left join public.messages parent on parent.id=m.reply_to_id and parent.chat_id=m.chat_id
+              where m.chat_id=(select chat_id from public.dm_pairs where {pair});""")
+            if counts != "9|7|6|2|1|1":
+                raise AssertionError(f"Unexpected personal chat message counts: {counts}")
+            print("PASS PostgreSQL confirmed nine messages, six replies to two peer messages "
+                  "and one edited row per student", flush=True)
+        return result
     finally:
         chat = value(f"select chat_id from public.dm_pairs where {pair};")
         if chat:
@@ -212,10 +230,27 @@ def run(paths, users, *, hold_page=False, history=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("accounts", type=Path, nargs=2)
+    parser.add_argument("accounts", type=Path, nargs="*")
+    parser.add_argument("--human", action="store_true")
     parser.add_argument("--prepared", action="store_true")
     parser.add_argument("--history", action="store_true")
     args = parser.parse_args()
+    if args.human:
+        if args.accounts or args.history or args.prepared:
+            parser.error("--human requires the isolated fixture and creates its own accounts")
+        from qa_local_account_journey import disposable_students
+        if value("select to_regclass('public.dm_pairs') is null;") != "t":
+            raise RuntimeError("DM fixture is already in use")
+        with disposable_students() as (paths, users, _), chat_journey_rpcs(), dm_schema(users):
+            if qa_accounts(paths) != list(users):
+                raise RuntimeError("Unexpected local test pair")
+            result = run(paths, users, human=True)
+        if value("select to_regclass('public.dm_pairs') is null;") != "t":
+            raise RuntimeError("DM fixture was not removed")
+        print("PASS isolated DM fixture removed", flush=True)
+        raise SystemExit(result)
+    if len(args.accounts) != 2:
+        parser.error("provide two local accounts or use --human")
     paths = [p.resolve(strict=True) for p in args.accounts]
     users = qa_accounts(paths)
     with (nullcontext() if args.prepared else chat_journey_rpcs()), (

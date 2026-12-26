@@ -16,6 +16,7 @@ import 'package:student_platform/src/ui/learning/models/chat_file.dart';
 import 'package:student_platform/src/ui/learning/models/message.dart';
 import 'package:student_platform/src/ui/learning/models/team.dart';
 import 'package:student_platform/src/ui/learning/state/team_cubit.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_composer_bar.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/composer/chat_plus_menu.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/messages/chat_message_list.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/search/chat_search_controller.dart';
@@ -311,6 +312,38 @@ void main() {
             .byWidgetPredicate((w) => w is SearchHighlight && w.isCurrent)
             .hitTestable(),
         findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('the author changes rooms while a student types a group reply',
+      (tester) async {
+    final cubit = await _openTeam(tester);
+    final target = find.text('План итоговый', findRichText: true);
+    await tester.ensureVisible(target.first);
+    await tester.pumpAndSettle();
+    await tester.longPress(target.first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ответить').last);
+    await tester.pumpAndSettle();
+    ChatComposerBar editor() => tester.widget(find.byType(ChatComposerBar));
+    expect(editor().replyTo?.id, 'm22');
+    await tester.enterText(find.byType(TextField).last, 'Я приду');
+    final source = _initial[22];
+    final revision = source.copyWith(
+        text: 'Аудитория 812',
+        editedAt: source.at.add(const Duration(minutes: 5)));
+    Future<void> showRevision(Message row) async {
+      final list = [..._initial]..[22] = row;
+      cubit.emit(TeamState(team: _team, chatHasSnapshot: true, chat: list));
+      await tester.pumpAndSettle();
+      expect(editor().replyTo?.id, 'm22');
+      expect(editor().controller.text, 'Я приду');
+    }
+
+    await showRevision(revision);
+    expect(editor().replyTo?.text, 'Аудитория 812');
+    await showRevision(source);
+    expect(editor().replyTo?.text, 'Аудитория 812');
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

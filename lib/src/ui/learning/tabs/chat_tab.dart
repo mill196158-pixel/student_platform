@@ -47,6 +47,7 @@ import 'chat/search/inline_search_bar.dart';
 import 'chat/assignments/assignment_form_dialog.dart';
 import 'chat/assignments/edit_assignment_dialog.dart';
 import 'chat/chat_dialog_guard.dart';
+import 'chat/current_reply.dart';
 import 'chat/selection_bars.dart';
 import 'chat/topics/create_topic_selection_screen.dart';
 import 'chat/collections/create_collection_screen.dart';
@@ -296,7 +297,9 @@ class _ChatTabState extends State<ChatTab>
 
   bool _canCopySelected(List<Message> selected) {
     if (selected.isEmpty) return false;
-    if (selected.any((m) => m.text.trim().isNotEmpty)) return true;
+    if (selected.any((m) => ca.ChatActions.copyTextForMessage(m).isNotEmpty)) {
+      return true;
+    }
     if (selected.length == 1 &&
         (selected.first.attachments?.isNotEmpty ?? false)) {
       return true;
@@ -319,7 +322,7 @@ class _ChatTabState extends State<ChatTab>
       return;
     }
     final text = selected
-        .map((m) => m.text.trim())
+        .map(ca.ChatActions.copyTextForMessage)
         .where((t) => t.isNotEmpty)
         .join('\n\n');
     if (text.isEmpty) {
@@ -2189,6 +2192,15 @@ class _ChatTabState extends State<ChatTab>
               ? (safeBottom + bottomActionsContent + 20)
               : (safeBottom + 82.0);
           final list = state.chat;
+          // Keep the latest quoted revision even if a later page omits it.
+          // The next draft save must use the same text as the composer.
+          final updatedReply = currentChatReply(_replyTo, list.reversed);
+          if (!identical(updatedReply, _replyTo)) {
+            _replyTo = updatedReply;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _draftReady) _forceSaveDraft();
+            });
+          }
           if (list.isNotEmpty) {
             _precacheRecentChatImages(list);
             _hydrateActionCards(list);

@@ -40,6 +40,7 @@ import 'src/core/session_keeper.dart';
 import 'src/core/auth_session_scope_host.dart';
 import 'src/core/auth_session_scope.dart';
 import 'src/core/app_connection_status.dart';
+import 'src/services/chat_file_access.dart';
 import 'src/core/pinned_media_host.dart';
 import 'src/core/pinned_media_switch.dart';
 import 'src/core/pinned_media_status_host.dart';
@@ -691,7 +692,7 @@ Future<void> _initializeApp(
         bool sameSession(OfflineSessionBinding expected) {
           return isSameLocalSnapshotSession(scope, expected, client.auth.currentSession);
         }
-        Future<bool> probeConnection() async {
+        Future<bool> probeConnection({bool contactOnly = false}) async {
           final abort = Completer<void>();
           final timer = Timer(const Duration(seconds: 2), () {
             if (!abort.isCompleted) abort.complete();
@@ -702,6 +703,12 @@ Future<void> _initializeApp(
               ..followRedirects = false
               ..headers['apikey'] = SupabaseConfig.anonKey;
             final response = await inner.send(request).timeout(const Duration(seconds: 3));
+            // Any HTTP response permits trying the authoritative file check.
+            // An interrupted health body must not suppress a possible denial.
+            if (contactOnly) {
+              unawaited(response.stream.drain<void>().catchError((Object _) {}));
+              return true;
+            }
             await response.stream.drain<void>().timeout(const Duration(seconds: 3));
             return response.statusCode == 200;
           } catch (_) {
@@ -712,6 +719,7 @@ Future<void> _initializeApp(
           }
         }
         _ordinaryHistoryOnlineProbe = probeConnection;
+        ChatFileAccess.bindServerContact(client, () => probeConnection(contactOnly: true));
         void watchForReconnect(OfflineSessionBinding expected) {
           reconnectTimer?.cancel();
           reconnectTimer = Timer.periodic(const Duration(seconds: 10), (timer) {
