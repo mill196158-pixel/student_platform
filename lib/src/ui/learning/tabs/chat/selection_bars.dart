@@ -27,6 +27,16 @@ class TopSelectionBar extends StatelessWidget implements PreferredSizeWidget {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onClose();
+      },
+      child: _toolbar(context),
+    );
+  }
+
+  Widget _toolbar(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 

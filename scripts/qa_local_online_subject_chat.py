@@ -1,7 +1,7 @@
 """Run real subject, team history, file-origin and restart journeys using local Supabase.
 
 Usage: python scripts/qa_local_online_subject_chat.py --fresh --file-origin
-Use --push-same, --switch, --ui-paging, --paging, --restart, --ack-crash,
+Use --push-same, --switch, --ui-paging, --ui-search, --paging, --restart, --ack-crash,
 --clean-device, --drafts or --events for the other journeys. Add --online-restart-probe
 to --restart on Windows to hold the server page during a third process launch. Accepts an existing local QA config
 instead of --fresh. Fresh accounts lease missing local chat RPCs for send/list
@@ -142,7 +142,7 @@ def run_fresh(args):
             recipientId=uid, login=login, email=email, password=password,
             peerId=peer, peerEmail=peer_email, peerPassword=peer_password,
             anonKey=status["ANON_KEY"], port=55321)), encoding="utf-8")
-        if set(args) & {"--switch", "--ui-paging", "--paging", "--ack", "--ack-crash", "--events"}:
+        if set(args) & {"--switch", "--ui-paging", "--ui-search", "--paging", "--ack", "--ack-crash", "--events"}:
             from qa_local_dm_messages import chat_journey_rpcs, dm_schema, value
             stack.enter_context(chat_journey_rpcs())
             if "--events" in args and value("""
@@ -175,7 +175,7 @@ def main():
     events = "--events" in sys.argv[2:]
     restart = "--clean-device" in sys.argv[2:] or "--restart" in sys.argv[2:] or "--ack" in sys.argv[2:] or "--ack-crash" in sys.argv[2:] or "--drafts" in sys.argv[2:] or events
     paging = "--paging" in sys.argv[2:]
-    file_origin = any(flag in sys.argv[2:] for flag in ("--file-origin", "--switch", "--ui-paging")) or restart or paging
+    file_origin = any(flag in sys.argv[2:] for flag in ("--file-origin", "--switch", "--ui-paging", "--ui-search")) or restart or paging
     if file_origin:
         ids.update({key: str(uuid4()) for key in ("file", "loose", "older", "unavailable")})
         ids.update({key: str(uuid4()) for key in ("otherOffering", "otherTeam", "otherChat", "otherMessage", "otherFile")})
@@ -195,6 +195,8 @@ def main():
         ids["switch"] = True
     if "--ui-paging" in sys.argv[2:]:
         ids["uiPaging"] = True
+    if "--ui-search" in sys.argv[2:]:
+        ids["uiSearch"] = True
     if restart:
         ids.update({key: str(uuid4()) for key in ("emptyTeam", "emptyChat", "coldTeam", "coldChat")})
     manifest.write_text(json.dumps(ids), encoding="utf-8")
@@ -262,8 +264,11 @@ def main():
         env = dict(os.environ, STUDENT_MATERIALS_LOCAL_CONFIG=str(config),
                    STUDENT_MATERIALS_LOCAL_MANIFEST=str(manifest))
         flutter = "flutter.bat" if os.name == "nt" else "flutter"
+        # Match the test session's issuer on every path, including the UI-only runs.
+        flutter_test = [flutter, "test", "--no-pub", "--reporter=expanded",
+                        "--dart-define=SUPABASE_URL=http://127.0.0.1:55321"]
         if paging:
-            return subprocess.call([flutter, "test", "--no-pub", "--reporter=expanded",
+            return subprocess.call([*flutter_test,
                 "test/ordinary_team_paging_local_test.dart"], cwd=ROOT, env=env)
         if restart:
             for role in ("empty", "cold"):
@@ -293,8 +298,7 @@ def main():
                     phases += ("online-restart",)
                 for phase in phases:
                     env["STUDENT_RESTART_PHASE"] = phase
-                    result = subprocess.call([flutter, "test", "--no-pub", "--reporter=expanded",
-                        "--dart-define=SUPABASE_URL=http://127.0.0.1:55321",
+                    result = subprocess.call([*flutter_test,
                         "test/ordinary_chat_restart_local_test.dart"], cwd=ROOT, env=env)
                     if phase == "online" and ids.get("crash"):
                         from qa_local_dm_messages import value
@@ -329,14 +333,13 @@ def main():
             thread = Thread(target=remove_test_membership, daemon=True)
             thread.start()
             try:
-                return subprocess.call([flutter, "test", "--no-pub", "--reporter=expanded",
+                return subprocess.call([*flutter_test,
                     "test/online_subject_chat_local_test.dart"], cwd=ROOT, env=env)
             finally:
                 stop.set()
                 thread.join(timeout=15)
                 for marker in (request_file, ack): marker.unlink(missing_ok=True)
-        return subprocess.call([flutter, "test", "--no-pub",
-                                "test/online_subject_chat_local_test.dart", "--reporter", "expanded"],
+        return subprocess.call([*flutter_test, "test/online_subject_chat_local_test.dart"],
                                cwd=ROOT, env=env)
     finally:
         # Exact generated UUIDs only. Existing QA users and their other fixtures stay intact.

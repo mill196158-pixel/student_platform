@@ -18,27 +18,21 @@ class SearchHighlight extends StatelessWidget {
   Widget build(BuildContext context) {
     if (!active) return child;
 
-    final decorated = AnimatedContainer(
-      duration: const Duration(milliseconds: 150),
-      decoration: BoxDecoration(
-        color: isCurrent ? Colors.amber.withOpacity(0.15) : Colors.transparent,
-        borderRadius: BorderRadius.circular(12),
-        border: isCurrent
-            ? Border.all(color: Colors.amber.withOpacity(0.6), width: 1)
-            : null,
+    // Paint the marker behind the row. Container would reserve border width
+    // and reflow the text each time the current result changes.
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: isCurrent ? onTap : null,
+      child: DecoratedBox(
+        decoration: isCurrent
+            ? BoxDecoration(
+                color: Colors.amber.withValues(alpha: .15),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.amber.withValues(alpha: .6)),
+              )
+            : const BoxDecoration(),
+        child: child,
       ),
-      child: child,
     );
-
-    // В режиме поиска позволяем тапом центрировать текущее сообщение
-    if (isCurrent && onTap != null) {
-      return GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onTap: onTap,
-        child: decorated,
-      );
-    }
-
-    return decorated;
   }
 }

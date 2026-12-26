@@ -39,6 +39,7 @@ import 'package:student_platform/src/ui/learning/tabs/chat/edit_message_dialog.d
 import 'package:student_platform/src/ui/learning/tabs/chat/widgets.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/search/chat_search_controller.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/search/inline_search_bar.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/chat_dialog_guard.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/selection_bars.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/composer.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/photo_send_choice.dart';
@@ -121,7 +122,11 @@ class UnifiedChatScreen extends StatefulWidget {
 }
 
 class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
+  bool get _dmSessionChanged =>
+      _isDm && _draftSeedDm?.matchesCurrentIdentity == false;
+
   bool get _autoWorkCurrent {
+    if (!mounted || _dmSessionChanged) return false;
     final barrier = widget.onlineBarrier, guard = widget.sessionIsCurrent;
     if (barrier == null && guard == null) return true;
     try { return mounted && barrier != null && guard != null && barrier.isOpen && guard(); }
@@ -129,15 +134,17 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _runAutoWork(Future<void> Function(bool Function()) operation) async {
+    if (!mounted || _dmSessionChanged) return;
     final barrier = widget.onlineBarrier, guard = widget.sessionIsCurrent;
     final service = widget.service;
     if (barrier == null && guard == null) {
-      await operation(() => true);
+      await operation(() => mounted && !_dmSessionChanged &&
+          identical(widget.service, service));
       return;
     }
     bool current() {
       try {
-        return mounted && barrier != null && guard != null && barrier.isOpen &&
+        return mounted && !_dmSessionChanged && barrier != null && guard != null && barrier.isOpen &&
             identical(widget.onlineBarrier, barrier) &&
             identical(widget.sessionIsCurrent, guard) &&
             identical(widget.service, service) && guard();
@@ -157,6 +164,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
   late final ChatScrollController _chatScroll;
   late final ChatSearchController _search;
+  List<Message> _visibleHistory = const [];
   late final PinController _pinsCtl;
   late final ChatAttachmentsController _att;
   late final Stream<ChatMessagesViewState> _messagesStream;
@@ -181,6 +189,9 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   bool _hasMoreOlderMessages = true;
   Message? _replyTo;
   Message? _editingMessage;
+  // Editing borrows the text field. Keep the unsent reply and cursor separate
+  // from the correction, even while a file finishes uploading in the draft.
+  ({TextEditingValue input, Message? reply})? _draftBeforeEdit;
 
   final Set<String> _typingUsers = {};
   Timer? _myTypingOff;
@@ -300,14 +311,44 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     return allowed && !_serverUnavailable;
   }
 
+  bool Function() _captureAttachmentTarget() {
+    final target = _captureSendTarget();
+    return () => target() && !_dmSessionChanged && _canComposeDm &&
+        _editingMessage == null && !_selecting;
+  }
+
+  Future<void> _pickFileForChat({String? keyboardImagePath}) async {
+    if (!_canComposeDm || _finishEditFirst()) return;
+    final current = _captureAttachmentTarget();
+    try {
+      final picked = keyboardImagePath == null
+          ? await _fileService.pickFile()
+          : File(keyboardImagePath);
+      if (picked == null || !current()) return;
+      final size = await picked.length();
+      if (!current()) return;
+      final cid = await widget.service.ensureChatId();
+      if (!current() || cid.isEmpty || (_isDm && cid != _currentChatIdDm)) return;
+      final file = LocalAttach(
+        path: picked.path,
+        name: picked.path.split(RegExp(r'[\\/]')).last,
+        mimeType: keyboardImagePath == null ? _guessMime(picked.path) : 'image/jpeg',
+        size: size,
+        isImage: keyboardImagePath != null || _isImagePath(picked.path),
+      );
+      if (_att.add(file)) {
+        unawaited(_att.upload(file, teamId: null, chatId: cid));
+        if (_isDm) _saveDraftDmDebounced();
+      }
+    } catch (_) {
+      if (current()) _showSnack('Не удалось прикрепить файл. Выберите его ещё раз.');
+    }
+  }
+
   Future<void> _pickPhotoForChat() async {
-    if (!_canComposeDm) return;
-    final owner = ChatFileAccess.userId;
-    final epoch = ChatFileAccess.generation;
+    if (!_canComposeDm || _finishEditFirst()) return;
+    final current = _captureAttachmentTarget();
     final service = widget.service;
-    bool current() => mounted && owner != null &&
-        ChatFileAccess.userId == owner && ChatFileAccess.generation == epoch &&
-        identical(widget.service, service) && _canComposeDm;
     final compress = await choosePhotoSendMode(context);
     if (compress == null || !current()) return;
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
@@ -330,16 +371,26 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     }
   }
 
-  Future<bool> _retryAfterSessionChange(LocalAttach file, {String? teamId}) async {
-    if (!_att.sessionInterrupted) return false;
-    final target = _att.ownedTargetForRetry(file);
-    if (target != null) await _att.retry(file, teamId: teamId, chatId: target,
-        canDispatch: () => mounted && _canComposeDm);
-    if (mounted && _att.sessionInterrupted) {
+  Future<void> _retryAttachment(LocalAttach file) async {
+    if (!_canComposeDm || _finishEditFirst()) return;
+    final current = _captureAttachmentTarget();
+    if (!current()) return;
+    if (const bool.fromEnvironment('CHAT_ATTACHMENT_SESSION_FENCE_QA') &&
+        _att.sessionInterrupted) {
+      final target = _att.ownedTargetForRetry(file);
+      if (target != null) {
+        await _att.retry(file, chatId: target, canDispatch: current);
+      }
+    } else {
+      final cid = await widget.service.ensureChatId();
+      if (!current() || cid.isEmpty || (_isDm && cid != _currentChatIdDm)) return;
+      await _att.retry(file, chatId: cid, canDispatch: current);
+      if (_isDm && current()) _saveDraftDmDebounced();
+    }
+    if (current() && _att.sessionInterrupted) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('Не удалось подтвердить сессию. Выбранный файл не удалён.')));
     }
-    return true;
   }
 
   // якорь для «⋯»
@@ -360,6 +411,18 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     _messagesStream = widget.service.watchMessagesState();
     _chatScroll = ChatScrollController(_scroll, _messageKeys);
     _search = ChatSearchController();
+    _search.field.addListener(() {
+      if (mounted && _search.isActive && identical(widget.service, _screenService)) {
+        _search.recompute(_visibleHistory, ChatSearchController.matchesMessage);
+      }
+    });
+    _search.bindScroll(
+      _chatScroll,
+      active: () => mounted && !_selecting &&
+          identical(widget.service, _screenService) &&
+          (ModalRoute.of(context)?.isCurrent ?? true),
+      messages: () => _visibleHistory,
+    );
     _pinsCtl = PinController();
     // Do not initialize network, presence, draft, file or keyboard handlers
     // for a local-only service. This path is an experimental QA boundary.
@@ -406,18 +469,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       if (call.method == 'onKeyboardImagePicked' || call.method == 'onPicked') {
         final path = (call.arguments ?? '') as String;
         if (path.isNotEmpty && mounted) {
-          if (!_canComposeDm) return null;
-          final file = LocalAttach(
-            path: path,
-            name: path.split('/').last,
-            mimeType: 'image/jpeg',
-            size: await File(path).length(),
-            isImage: true,
-          );
-          _att.add(file);
-          final cid = await widget.service.ensureChatId();
-          _att.upload(file, teamId: null, chatId: cid);
-          _saveDraftDmDebounced();
+          await _pickFileForChat(keyboardImagePath: path);
         }
       }
       return null;
@@ -425,7 +477,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _initializeChat() async {
-    if (_chatInitializing || !mounted) return;
+    if (_chatInitializing || !mounted || _dmSessionChanged) return;
     final outbox = ForwardOutbox.capture(context);
     setState(() {
       _chatInitializing = true;
@@ -435,9 +487,9 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     try {
       final owner = widget.service.currentUserId;
       if (_isDm) await _loadDmBlockRelationship();
-      if (!mounted) return;
+      if (!mounted || _dmSessionChanged) return;
       cid = await widget.service.ensureChatId();
-      if (!mounted) return;
+      if (!mounted || _dmSessionChanged) return;
       _currentChatIdDm = cid;
       final route = ModalRoute.of(context);
       _leaveActiveChat?.call();
@@ -453,11 +505,11 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       );
       if (!_draftRestored) {
         await _restoreDraftDm();
-        if (!mounted) return;
+        if (!mounted || _dmSessionChanged) return;
         _draftRestored = true;
       }
       await _consumeForwardOutboxIfAny(cid, outbox, fromInitialization: true);
-      if (!mounted) return;
+      if (!mounted || _dmSessionChanged) return;
       setState(() => _dmComposerReady = true);
     } catch (e) {
       if (!mounted) return;
@@ -478,9 +530,9 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     // History and receipt failures must not disable an initialized composer.
     try {
       await _initEntryBoundary();
-      if (!mounted) return;
+      if (!mounted || _dmSessionChanged) return;
       if (_isDm) await _initDmPeerReadReceipts(cid);
-      if (!mounted) return;
+      if (!mounted || _dmSessionChanged) return;
       unawaited(_prefetchOldFilesForDm());
       await _jumpToBottom();
       if (!mounted) return;
@@ -498,6 +550,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     _connection?.removeListener(_onConnectionChanged);
     _quoteHighlightTimer?.cancel();
     _readLifecycle?.dispose();
+    _search.dispose();
     DraftRecoveryJournal.changes.removeListener(_onDraftJournalChangedDm);
     if (_initialCachedOnly) {
       _scroll.dispose();
@@ -706,7 +759,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   void _setDraftReply(Message? message) {
-    if (_serverUnavailable) return;
+    if (_serverUnavailable || _finishEditFirst()) return;
     setState(() => _replyTo = message);
     if (_isDm) {
       _draftRevisionDm++;
@@ -736,15 +789,15 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
               'uploadedFileId': f.uploadedFileId,
             })
         .toList();
+    final held = _draftBeforeEdit;
     _draftWriterDm?.save({
-      'text': _ctrl.text,
+      'text': held?.input.text ?? _ctrl.text,
       'files': filesData,
-      'reply': _replyTo?.toJson(),
+      'reply': (held == null ? _replyTo : held.reply)?.toJson(),
     });
   }
 
   void _forceSaveDraftDm() {
-    if (_editingMessage != null) return;
     _draftSaveTimerDm?.cancel();
     // ignore: discarded_futures
     _saveDraftDm();
@@ -1344,7 +1397,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _startForwardSelection(List<Message> selected, {VoidCallback? onPrepared}) async {
-    if (selected.isEmpty) return;
+    if (selected.isEmpty || _finishEditFirst()) return;
     if (completeForwardSelection(
             selected.map((message) => message.id).toList(), selected) ==
         null) {
@@ -1570,7 +1623,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       _showJump = show;
       if (mounted) setState(() {});
     }
-    if (_isNearHistoryTop()) {
+    if (!_search.isSearching && _isNearHistoryTop()) {
       _loadOlderMessages();
     }
     if (_chatScroll.atBottom()) {
@@ -1592,22 +1645,28 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     return position.pixels >= position.maxScrollExtent - 240;
   }
 
-  Future<void> _loadOlderMessages() async {
-    if (_loadingOlderMessages || !_hasMoreOlderMessages) return;
-    final list = widget.service.currentMessages;
-    if (list.isEmpty) return;
-
-    final oldest = list.reduce((a, b) => a.at.isBefore(b.at) ? a : b);
-    final anchor = _chatScroll.capturePrependAnchor();
+  Future<bool> _loadOlderMessages({bool fromSearch = false}) async {
+    if (_loadingOlderMessages || !_hasMoreOlderMessages) return true;
+    final service = widget.service;
+    final list = service.currentMessages.where((m) => !m.isLocal);
+    if (list.isEmpty) return true;
+    final oldest = list.reduce((a, b) {
+      final byTime = a.at.compareTo(b.at);
+      return byTime < 0 || (byTime == 0 && a.id.compareTo(b.id) < 0) ? a : b;
+    });
+    final anchor = fromSearch ? null : _chatScroll.capturePrependAnchor();
     _loadingOlderMessages = true;
     if (mounted) setState(() {});
 
     try {
-      await widget.service.loadOlderMessages(before: oldest, limit: 50);
-      _hasMoreOlderMessages = widget.service.messagesViewState.hasMoreBefore;
-      await _chatScroll.restorePrependAnchor(anchor);
+      await service.loadOlderMessages(before: oldest, limit: 50);
+      if (!mounted || !identical(widget.service, service)) return false;
+      _hasMoreOlderMessages = service.messagesViewState.hasMoreBefore;
+      if (!_search.isSearching) await _chatScroll.restorePrependAnchor(anchor);
+      return true;
     } catch (_) {
       // Network/RPC failure: keep hasMore so scroll can retry.
+      return false;
     } finally {
       _loadingOlderMessages = false;
       if (mounted) setState(() {});
@@ -1748,11 +1807,13 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
     final count = deletable.length;
     final skipped = selected.length - count;
+    final guard = ChatDialogGuard.capture(context);
+    if (!guard.isCurrent) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
-        return AlertDialog(
+        return guard.wrap(AlertDialog(
           title: Text(count == 1 ? 'Удалить сообщение?' : 'Удалить сообщения?'),
           content: Text(
             skipped > 0
@@ -1763,31 +1824,31 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
+              onPressed: () => guard.close(ctx, false),
               child: const Text('Отмена'),
             ),
             TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
+              onPressed: () => guard.close(ctx, true),
               style: TextButton.styleFrom(foregroundColor: cs.error),
               child: const Text('Удалить'),
             ),
           ],
-        );
+        ));
       },
     );
-    if (confirmed != true || !mounted || _serverUnavailable) return;
+    if (!guard.isCurrent || confirmed != true || !mounted || _serverUnavailable) return;
 
     for (final m in deletable) {
-      if (!mounted || _serverUnavailable) return;
+      if (!mounted || !guard.isCurrent || _serverUnavailable) return;
       try {
         await widget.service.deleteMessage(m.id);
       } catch (_) {
-        if (!mounted) return;
+        if (!mounted || !guard.isCurrent) return;
         _showSnack('Не удалось удалить сообщение');
         return;
       }
     }
-    if (!mounted) return;
+    if (!mounted || !guard.isCurrent) return;
     _exitSelection();
   }
 
@@ -1813,20 +1874,26 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     _beginInlineEdit(m);
   }
 
+  bool _finishEditFirst() {
+    if (_editingMessage == null) return false;
+    _showSnack('Сначала сохраните или отмените правку.');
+    return true;
+  }
+
   void _beginInlineEdit(Message m) {
-    if (!_canComposeDm) return;
-    _draftSaveTimerDm?.cancel();
+    if (!_canComposeDm || _isSending || _finishEditFirst()) return;
+    if (_forwardPackageAttached || _preparingForward) {
+      _showSnack('Сначала отправьте или отмените пересылку.');
+      return;
+    }
+    if (_isDm) _forceSaveDraftDm();
     setState(() {
+      _draftBeforeEdit = (
+        input: _ctrl.value.copyWith(composing: TextRange.empty),
+        reply: _replyTo,
+      );
       _editingMessage = m;
       _replyTo = null;
-      _forwardPackageAttached = false;
-      _forwardPreparationGeneration++;
-      _preparingForward = false;
-      _forwardPreparationFailed = false;
-      _stagedForward = null;
-      _forwardSelectedIds.clear();
-      _stagedForwardFileIds.clear();
-      _att.pending.removeWhere((file) => file.path == '__FG__');
       _ctrl.text = m.text;
       _ctrl.selection = TextSelection(
         baseOffset: 0,
@@ -1837,22 +1904,22 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     services.SystemChannels.textInput.invokeMethod('TextInput.show');
   }
 
-  Future<void> _cancelInlineEdit({bool restoreDraft = true}) async {
-    if (_editingMessage == null) return;
-    _draftSaveTimerDm?.cancel();
+  void _endInlineEdit() {
+    final draft = _draftBeforeEdit;
+    if (draft == null) return;
     setState(() {
+      _ctrl.value = draft.input;
+      _replyTo = draft.reply;
       _editingMessage = null;
-      _ctrl.clear();
+      _draftBeforeEdit = null;
     });
-    if (restoreDraft && _isDm) {
-      await _restoreDraftDm();
-    }
   }
 
   Future<bool> _submitInlineEdit() async {
     final editing = _editingMessage;
     if (editing == null) return false;
-    final nextText = _ctrl.text.trim();
+    final submitted = _ctrl.text;
+    final nextText = submitted.trim();
     if (nextText.isEmpty) {
       _showSnack('Текст не может быть пустым');
       return true;
@@ -1862,20 +1929,23 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       return true;
     }
     if (nextText == editing.text.trim()) {
-      await _cancelInlineEdit();
+      _endInlineEdit();
       return true;
     }
 
     _isSending = true;
     if (mounted) setState(() {});
     try {
-      await widget.service.editOwnMessage(editing.id, nextText);
-      if (!mounted) return true;
-      setState(() {
-        _editingMessage = null;
-        _ctrl.clear();
-      });
-      if (_isDm) await _clearDraftDm();
+      final saved = await widget.service.editOwnMessage(editing.id, nextText);
+      if (!mounted || !identical(_editingMessage, editing) ||
+          !identical(widget.service, _screenService) ||
+          _draftOwnerDm?.canRead == false) return true;
+      if (_ctrl.text == submitted) {
+        _endInlineEdit();
+      } else {
+        // Further typing belongs to a new correction of the saved version.
+        setState(() => _editingMessage = saved);
+      }
     } catch (e) {
       _showSnack(friendlyEditMessageError(e));
     } finally {
@@ -1908,13 +1978,12 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _send(String text) async {
-    if (_serverUnavailable) return;
+    if (!_canComposeDm || _isSending) return;
     if (_editingMessage != null) {
       await _submitInlineEdit();
       return;
     }
-    if (_isUploadingAttachments || _hasFailedAttachments || _isSending) return;
-    if (!_canComposeDm) return;
+    if (_isUploadingAttachments || _hasFailedAttachments) return;
     final legacy = _legacyTextScope;
     bool plainText(String value) {
       if (value.contains('__FG__')) return false;
@@ -2439,11 +2508,8 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       ],
     );
 
-    if (selected == 'search') {
-      // ⚠️ фикс «первого нажатия»: принудительно перерисовываем экран
-      setState(() {
-        _search.setActive(true);
-      });
+    if (mounted && selected == 'search' && identical(widget.service, _screenService)) {
+      setState(() => _search.setActive(true));
     }
   }
 
@@ -2454,6 +2520,23 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
       return const Scaffold(body: Center(child: Text('Чат недоступен.')));
     }
     if (_initialCachedOnly) return _buildCachedDm(context);
+    if (_isDm && _draftSeedDm != null) {
+      // Observe the route's original owner even before ensureChatId resolves
+      // and before a draft writer starts listening for session changes.
+      AuthSessionScopeHost.maybeOf(context);
+      if (_dmSessionChanged) {
+        return Scaffold(
+          appBar: AppBar(),
+          body: const Center(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('Сессия изменилась. Откройте чат снова.',
+                  textAlign: TextAlign.center),
+            ),
+          ),
+        );
+      }
+    }
     final titleText = widget.title == null || widget.title!.trim().isEmpty
         ? (widget.service.mode == ChatMode.dm ? kDmTitleFallback : 'Чат')
         : (widget.service.mode == ChatMode.dm
@@ -2539,8 +2622,9 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
           final initialLoading = view.showInitialPlaceholder;
           final loadError = view.showError;
 
-          if (_search.isActive) {
-            _search.recompute(list, _isMatch);
+          _visibleHistory = list;
+          if (_search.isSearching) {
+            _search.recompute(list, ChatSearchController.matchesMessage);
           }
 
           if (list.isNotEmpty) {
@@ -2549,9 +2633,10 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
             _lastRenderedLastId = newLastId;
             final sendingHere = list.last.isSending &&
                 list.last.isMine(widget.service.currentUserId);
-            if (changed && (sendingHere || _chatScroll.nearBottom())) {
+            if (changed && !_search.isSearching && !_selecting &&
+                (sendingHere || _chatScroll.nearBottom())) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (!mounted) return;
+                if (!mounted || _search.isSearching || _selecting) return;
                 _jumpToBottom();
                 _scheduleSeenCheck();
               });
@@ -2573,10 +2658,14 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
 
           return Column(
             children: [
-              if (_search.isActive)
+              if (_search.isActive && !_selecting)
                 InlineSearchBar(
-                    controller: _search,
-                    onClose: () => setState(() => _search.setActive(false)),
+                  controller: _search,
+                  onClose: () => setState(() => _search.setActive(false)),
+                  loadingEarlier: _loadingOlderMessages,
+                  searchEarlier: view.hasMoreBefore && _hasMoreOlderMessages
+                      ? () => _loadOlderMessages(fromSearch: true)
+                      : null,
                 )
               else if (!_selecting && pins.isNotEmpty)
                 PinnedStripContainer(
@@ -2663,24 +2752,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                               _composerCaps?.canEditOwnBeforeActivity,
                           onRetryFailedText:
                               isDm ? (m) => unawaited(_retryFailedDm(m)) : null,
-                          onAttachFile: () async {
-                            if (!_canComposeDm) return;
-                            final file = await _fileService.pickFile();
-                            if (file == null || !mounted) return;
-                            final path = file.path;
-                            final isImage = _isImagePath(path);
-                            final attached = LocalAttach(
-                              path: path,
-                              name: path.split('/').last,
-                              mimeType: _guessMime(path),
-                              size: await file.length(),
-                              isImage: isImage,
-                            );
-                            _att.add(attached);
-                            final cid = await widget.service.ensureChatId();
-                            _att.upload(attached, teamId: null, chatId: cid);
-                            _saveDraftDmDebounced();
-                          },
+                          onAttachFile: _pickFileForChat,
                           initialLoading: initialLoading,
                           loadError: loadError,
                           onRetryLoad: () {
@@ -2688,7 +2760,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                           },
                         ),
                       ),
-                      if (_loadingOlderMessages)
+                      if (_loadingOlderMessages && !_search.isSearching)
                         const Positioned(
                           top: 8,
                           left: 0,
@@ -2701,7 +2773,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                             ),
                           ),
                         ),
-                      if (_showJump)
+                      if (_showJump && !_search.isActive)
                         Positioned(
                           right: 12,
                           bottom: _selecting ? 20 : (safeBottom + 82.0),
@@ -2713,17 +2785,18 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
               ),
 
               // Тонкая полоска статуса нужна только для реальной загрузки файлов.
-              if (!_selecting && _editingMessage != null)
+              if (!_selecting && _editingMessage != null &&
+                  (!isDm || (_dmAvailable && _draftOwnerDm?.canRead == true)))
                 _InlineEditBar(
                   message: _editingMessage!,
-                  onCancel: _cancelInlineEdit,
+                  onCancel: _isSending ? null : _endInlineEdit,
                 ),
 
-              if (isDm && !_selecting && _dmComposerReady &&
+              if (isDm && !_selecting && _editingMessage == null && _dmComposerReady &&
                   (_draftOwnerDm?.canRead ?? false) && _legacyDraftAvailableDm)
                 TextButton(onPressed: () => unawaited(_importLegacyDraftDm()),
                     child: const Text('Восстановить прежний черновик')),
-              if (isDm && !_selecting && _dmComposerReady &&
+              if (isDm && !_selecting && _editingMessage == null && _dmComposerReady &&
                   (_draftOwnerDm?.canRead ?? false) && _recoveryDraftsDm.isNotEmpty)
                 TextButton(onPressed: () => unawaited(_restoreRecoveryDraftDm()),
                     child: const Text('Восстановить несохранённый черновик')),
@@ -2807,7 +2880,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                                 // DM: typing UI is intentionally hidden until the feature is ready.
                                 someoneTyping: false,
                                 typingNames: const [],
-                                attachedFiles: _att.pending
+                                attachedFiles: _editingMessage != null ? const [] : _att.pending
                                     .map((f) => AttachedFile(
                                           localId: f.localId,
                                           path: f.path,
@@ -2820,11 +2893,11 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                                           uploadedFileId: f.uploadedFileId,
                                         ))
                                     .toList(),
-                                isUploading: _isUploadingAttachments,
-                                hasFailedUploads: _hasFailedAttachments,
+                                isUploading: _editingMessage == null && _isUploadingAttachments,
+                                hasFailedUploads: _editingMessage == null && _hasFailedAttachments,
                                 isSending: _isSending,
                                 onAddFile: (ui) {
-                                  if (!_canComposeDm) return;
+                                  if (!_canComposeDm || _finishEditFirst()) return;
                                   _att.add(LocalAttach(
                                     path: ui.path,
                                     name: ui.name,
@@ -2862,18 +2935,9 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                                   _saveDraftDmDebounced();
                                 },
                                 onRetryFile: (ui) async {
-                                  if (!_canComposeDm) return;
-                                  final local = _att.pending.firstWhere(
-                                      (f) => f.localId == ui.localId);
-                                  if (const bool.fromEnvironment('CHAT_ATTACHMENT_SESSION_FENCE_QA') &&
-                                      await _retryAfterSessionChange(local)) return;
-                                  if (!mounted) return;
-                                  if (!_canComposeDm) return;
-                                  final cid =
-                                      await widget.service.ensureChatId();
-                                  await _att.retry(local,
-                                      teamId: null, chatId: cid);
-                                  _saveDraftDmDebounced();
+                                  final local = _att.pending.where(
+                                      (file) => file.localId == ui.localId).firstOrNull;
+                                  if (local != null) await _retryAttachment(local);
                                 },
                                 onSend: () => _send(_ctrl.text),
                                 onPickImage: _pickPhotoForChat,
@@ -2883,26 +2947,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                                   services.SystemChannels.textInput
                                       .invokeMethod('TextInput.show');
                                 },
-                                onAttachFile: () async {
-                                  if (!_canComposeDm) return;
-                                  final file = await _fileService.pickFile();
-                                  if (file != null) {
-                                    final path = file.path;
-                                    final attached = LocalAttach(
-                                      path: path,
-                                      name: path.split('/').last,
-                                      mimeType: _guessMime(path),
-                                      size: await file.length(),
-                                      isImage: _isImagePath(path),
-                                    );
-                                    _att.add(attached);
-                                    final cid =
-                                        await widget.service.ensureChatId();
-                                    _att.upload(attached,
-                                        teamId: null, chatId: cid);
-                                    _saveDraftDmDebounced();
-                                  }
-                                },
+                                onAttachFile: _pickFileForChat,
                                 onPinText: (text) => _pinsCtl.pinText(text),
                               )
                             : ChatComposerBar(
@@ -2983,44 +3028,19 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
                                   }
                                 },
                                 onRetryFile: (ui) async {
-                                  final local = _att.pending.firstWhere(
-                                      (f) => f.localId == ui.localId);
-                                  if (const bool.fromEnvironment('CHAT_ATTACHMENT_SESSION_FENCE_QA') &&
-                                      await _retryAfterSessionChange(local)) return;
-                                  if (!mounted) return;
-                                  final cid =
-                                      await widget.service.ensureChatId();
-                                  await _att.retry(local,
-                                      teamId: null, chatId: cid);
+                                  final local = _att.pending.where(
+                                      (file) => file.localId == ui.localId).firstOrNull;
+                                  if (local != null) await _retryAttachment(local);
                                 },
                                 onSend: () => _send(_ctrl.text),
                                 onPickImage: _pickPhotoForChat,
                                 onOpenEmoji: () =>
                                     _composerFocus.requestFocus(),
-                                onAttachFile: () async {
-                                  final file = await _fileService.pickFile();
-                                  if (file != null) {
-                                    final path = file.path;
-                                    final attached = LocalAttach(
-                                      path: path,
-                                      name: path.split('/').last,
-                                      mimeType: _guessMime(path),
-                                      size: await file.length(),
-                                      isImage: _isImagePath(path),
-                                    );
-                                    _att.add(attached);
-                                    final cid =
-                                        await widget.service.ensureChatId();
-                                    _att.upload(attached,
-                                        teamId: null, chatId: cid);
-                                  }
-                                },
+                                onAttachFile: _pickFileForChat,
                                 onPinText: (text) => _pinsCtl.pinText(text),
                                 onFind: () async {
                                   FocusScope.of(context).unfocus();
-                                  _search.setActive(true);
-                                  setState(
-                                      () {}); // на всякий случай перерисовка
+                                  setState(() => _search.setActive(true));
                                 },
                                 showProposeInPlus: showPropose,
                                 showTopicSelectionInPlus: showTopicSelection,
@@ -3312,6 +3332,7 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
   }
 
   Future<void> _handlePackageMenuAction(Message m, String action) async {
+    if (!mounted || _dmSessionChanged) return;
     if (_serverUnavailable && action != 'Скопировать' && action != 'Выбрать') return;
     switch (action) {
       case 'Ответить':
@@ -3349,35 +3370,6 @@ class _UnifiedChatScreenState extends State<UnifiedChatScreen> {
     }
   }
 
-  bool _isMatch(Message m, String query) {
-    if (query.isEmpty) return false;
-    final q = query.toLowerCase().trim();
-    if (m.text.toLowerCase().contains(q)) return true;
-    if (m.authorName.toLowerCase().contains(q)) return true;
-    if (m.authorLogin.toLowerCase().contains(q)) return true;
-    for (final f in (m.attachments ?? const <ChatFile>[])) {
-      if (f.fileName.toLowerCase().contains(q)) return true;
-      final ext = f.fileName.split('.').last.toLowerCase();
-      if (ext.contains(q)) return true;
-    }
-    if (ChatSearchController.matchesTime(m, q)) return true;
-    final words = q.split(' ');
-    if (words.length > 1) {
-      final textLower = m.text.toLowerCase();
-      final authorLower = m.authorName.toLowerCase();
-      bool all = true;
-      for (final w in words) {
-        if (w.length > 2 &&
-            !textLower.contains(w) &&
-            !authorLower.contains(w)) {
-          all = false;
-          break;
-        }
-      }
-      if (all) return true;
-    }
-    return false;
-  }
 }
 
 class _InlineEditBar extends StatelessWidget {
@@ -3387,7 +3379,7 @@ class _InlineEditBar extends StatelessWidget {
   });
 
   final Message message;
-  final Future<void> Function() onCancel;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -3417,7 +3409,7 @@ class _InlineEditBar extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Редактирование',
+                  onCancel == null ? 'Сохраняем…' : 'Редактирование',
                   style: theme.textTheme.labelMedium?.copyWith(
                     color: theme.colorScheme.primary,
                     fontWeight: FontWeight.w800,
@@ -3429,7 +3421,7 @@ class _InlineEditBar extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: Colors.black.withValues(alpha: 0.62),
+                      color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
               ],
@@ -3438,7 +3430,7 @@ class _InlineEditBar extends StatelessWidget {
           IconButton(
             tooltip: 'Отменить редактирование',
             icon: const Icon(Icons.close_rounded),
-            onPressed: () => onCancel(),
+            onPressed: onCancel,
           ),
         ],
       ),

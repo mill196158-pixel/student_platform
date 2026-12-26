@@ -46,6 +46,7 @@ import 'chat/widgets.dart';
 import 'chat/search/inline_search_bar.dart';
 import 'chat/assignments/assignment_form_dialog.dart';
 import 'chat/assignments/edit_assignment_dialog.dart';
+import 'chat/chat_dialog_guard.dart';
 import 'chat/selection_bars.dart';
 import 'chat/topics/create_topic_selection_screen.dart';
 import 'chat/collections/create_collection_screen.dart';
@@ -106,6 +107,7 @@ class ChatTab extends StatefulWidget {
   /// Deeplink: scroll to and briefly highlight this message in chat history.
   final String? highlightMessageId;
   final int fileMessageRequest;
+  final int searchRequest;
 
   const ChatTab({
     super.key,
@@ -114,6 +116,7 @@ class ChatTab extends StatefulWidget {
     this.isActive = true,
     this.highlightMessageId,
     this.fileMessageRequest = 0,
+    this.searchRequest = 0,
     this.forwardTargetOverride,
     this.copyForwardFileOverride,
     this.debugAfterDurableCancel,
@@ -338,11 +341,13 @@ class _ChatTabState extends State<ChatTab>
 
     final count = deletable.length;
     final skipped = selected.length - count;
+    final guard = ChatDialogGuard.capture(context);
+    if (!guard.isCurrent) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
-        return AlertDialog(
+        return guard.wrap(AlertDialog(
           title: Text(count == 1 ? 'Удалить сообщение?' : 'Удалить сообщения?'),
           content: Text(
             skipped > 0
@@ -353,31 +358,31 @@ class _ChatTabState extends State<ChatTab>
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
+              onPressed: () => guard.close(ctx, false),
               child: const Text('Отмена'),
             ),
             TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
+              onPressed: () => guard.close(ctx, true),
               style: TextButton.styleFrom(foregroundColor: cs.error),
               child: const Text('Удалить'),
             ),
           ],
-        );
+        ));
       },
     );
-    if (confirmed != true || !mounted || !_canSend) return;
+    if (!guard.isCurrent || confirmed != true || !mounted || !_canSend) return;
 
     for (final m in deletable) {
-      if (!mounted || !_canSend) return;
+      if (!mounted || !guard.isCurrent || !_canSend) return;
       try {
         await context.read<TeamCubit>().removeMessage(m.id);
       } catch (_) {
-        if (!mounted) return;
+        if (!mounted || !guard.isCurrent) return;
         _showSelectionSnack('Не удалось удалить сообщение');
         return;
       }
     }
-    if (!mounted) return;
+    if (!mounted || !guard.isCurrent) return;
     _exitSelection();
   }
 
@@ -452,6 +457,9 @@ class _ChatTabState extends State<ChatTab>
   final _accountDraftStore = AccountDraftStore();
   DraftSessionOwner? _draftOwner;
   DraftSessionSeed? _draftSeed;
+  late final bool _scopedRoute;
+  bool get _sessionUnavailable =>
+      _scopedRoute && _draftSeed?.matchesCurrentIdentity != true;
   AccountDraftWriter? _draftWriter;
   int _draftRevision = 0;
   bool _draftHydrating = false;
@@ -466,57 +474,22 @@ class _ChatTabState extends State<ChatTab>
       (_draftOwner?.canRead ?? _draftSeed?.confirm()?.canRead ?? false);
   final _recoveryJournal = DraftRecoveryJournal();
   List<Map<String, dynamic>> _recoveryDrafts = const [];
-  String? _lastAutoScrollTarget;
   final _readProgress = ChatReadProgress();
   late final AppLifecycleListener _readLifecycle;
   Timer? _seenDebounce; // ➜ NEW: debounce для автопрочтения
   String? _lastRenderedLastId; // ➜ NEW: отслеживаем последний id в ленте
   ForwardPayload? _stagedForward; // пакет для пересылки из других чатов
 
-  // Функция поиска сообщений - используется в ChatSearchController
   bool _isMessageMatched(Message m, String query) {
-    if (query.isEmpty) return false;
-    final q = query.toLowerCase().trim();
-
-    // Поиск по тексту сообщения (основной)
-    if (m.text.toLowerCase().contains(q)) return true;
-
-    // Поиск по имени автора
-    if (m.authorName.toLowerCase().contains(q)) return true;
-    if (m.authorLogin.toLowerCase().contains(q)) return true;
-
-    // Поиск по вложениям
-    final atts = m.attachments ?? const <ChatFile>[];
-    for (final f in atts) {
-      if (f.fileName.toLowerCase().contains(q)) return true;
-      // Поиск по расширению файла
-      final ext = f.fileName.split('.').last.toLowerCase();
-      if (ext.contains(q)) return true;
+    if (_blockedUserIds.contains(m.authorId.trim()) &&
+        !_revealedBlockedMessageIds.contains(m.id) &&
+        !m.isSystem &&
+        m.type != MessageType.assignmentDraft &&
+        m.type != MessageType.assignmentPublished &&
+        (m.assignmentId ?? '').isEmpty) {
+      return false;
     }
-
-    // Поиск по времени (часы:минуты)
-    if (ChatSearchController.matchesTime(m, q)) return true;
-
-    // Поиск по частичному совпадению слов
-    final words = q.split(' ');
-    if (words.length > 1) {
-      final textLower = m.text.toLowerCase();
-      final authorLower = m.authorName.toLowerCase();
-
-      // Проверяем, содержатся ли все слова в тексте или авторе
-      bool allWordsFound = true;
-      for (final word in words) {
-        if (word.length > 2 && // игнорируем короткие слова
-            !textLower.contains(word) &&
-            !authorLower.contains(word)) {
-          allWordsFound = false;
-          break;
-        }
-      }
-      if (allWordsFound) return true;
-    }
-
-    return false;
+    return ChatSearchController.matchesMessage(m, query);
   }
   // removed: legacy file cache fetch; composer picked image not used
 
@@ -594,7 +567,9 @@ class _ChatTabState extends State<ChatTab>
       _scheduleSeenCheck();
       if (widget.isActive) unawaited(_refreshSendAccess());
     });
-    _draftSeed = DraftSessionSeed.capture(AuthSessionScopeHost.maybeRead(context));
+    final scope = AuthSessionScopeHost.maybeRead(context);
+    _scopedRoute = scope != null;
+    _draftSeed = DraftSessionSeed.capture(scope);
     _currentChatId = context.read<TeamCubit>().state.team.id;
     DraftRecoveryJournal.changes.addListener(_onDraftJournalChanged);
     _scroll = ScrollController();
@@ -623,24 +598,15 @@ class _ChatTabState extends State<ChatTab>
     _repo = ChatRepository(
         supabase: Supabase.instance.client, fileService: _fileService);
 
-    // Добавляем слушатель для поля поиска
     _search.field.addListener(() {
-      if (mounted) {
+      if (mounted && _search.isActive) {
         _search.recompute(
             context.read<TeamCubit>().state.chat, _isMessageMatched);
       }
     });
-
-    // Автопрокрутка при смене текущей цели поиска
-    _search.addListener(() async {
-      if (!mounted) return;
-      final id = _search.currentTargetId;
-      if (_search.isActive && id.isNotEmpty && id != _lastAutoScrollTarget) {
-        _lastAutoScrollTarget = id;
-        WidgetsBinding.instance
-            .addPostFrameCallback((_) => _scrollToMessage(id));
-      }
-    });
+    _search.bindScroll(_chatScroll,
+        active: () => mounted && widget.isActive && _chatRouteCurrent && !_selectingMessages,
+        messages: () => context.read<TeamCubit>().state.chat);
 
     // Добавляем слушатель потери фокуса для сохранения черновика
     _composerFocus.addListener(() {
@@ -677,21 +643,17 @@ class _ChatTabState extends State<ChatTab>
       if (call.method == 'onKeyboardImagePicked' || call.method == 'onPicked') {
         if (!mounted || !widget.isActive || !_canSend) return null;
         final path = (call.arguments ?? '') as String;
-        if (path.isNotEmpty && mounted) {
-          // Добавляем файл в pending список
-          final file = LocalAttach(
+        if (path.isNotEmpty) {
+          final current = _captureAttachmentTarget();
+          final size = await File(path).length();
+          if (!current()) return null;
+          await _queueAndUploadAttachment(LocalAttach(
             path: path,
-            name: path.split('/').last,
+            name: path.split(RegExp(r'[\\/]')).last,
             mimeType: 'image/jpeg',
-            size: await File(path).length(),
+            size: size,
             isImage: true,
-          );
-          if (!mounted || !widget.isActive || !_canSend) return null;
-          _att.add(file);
-          final teamId = context.read<TeamCubit>().state.team.id;
-          final chatId = await _getChatIdForTeam(teamId);
-          // ignore: unawaited_futures
-          _att.upload(file, teamId: teamId, chatId: chatId);
+          ), guard: current);
         }
       }
       return null;
@@ -699,7 +661,7 @@ class _ChatTabState extends State<ChatTab>
 
     // Устанавливаем ID чата и восстанавливаем черновик
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || _sessionUnavailable) return;
       // Получаем ID чата из TeamCubit
       final teamId = context.read<TeamCubit>().state.team.id;
       _currentChatId = teamId;
@@ -721,6 +683,15 @@ class _ChatTabState extends State<ChatTab>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // The owner may change before the draft writer starts observing auth.
+    if (_scopedRoute) AuthSessionScopeHost.maybeOf(context);
+    if (_sessionUnavailable && _selectingMessages) {
+      _selectingMessages = false;
+      _selectedMessageIds.clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_selectingMessages) widget.onSelectingChanged?.call(false);
+      });
+    }
     final wasCurrent = _chatRouteCurrent;
     _chatRouteCurrent = ModalRoute.isCurrentOf(context) ?? true;
     final connection = AppConnectionStatusHost.maybeOf(context);
@@ -770,8 +741,12 @@ class _ChatTabState extends State<ChatTab>
   @override
   void didUpdateWidget(covariant ChatTab oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.isActive && oldWidget.searchRequest != widget.searchRequest) {
+      _search.setActive(true);
+    }
     if (oldWidget.fileMessageRequest != widget.fileMessageRequest ||
         oldWidget.highlightMessageId != widget.highlightMessageId) {
+      if (_search.isActive) _search.setActive(false);
       _deeplinkHighlightStarted = false;
       _deeplinkHighlightId = null;
     }
@@ -845,7 +820,7 @@ class _ChatTabState extends State<ChatTab>
       if (mounted) setState(() {});
     }
 
-    if (_isNearHistoryTop()) {
+    if (!_search.isSearching && _isNearHistoryTop()) {
       _loadOlderMessages();
     }
 
@@ -932,21 +907,24 @@ class _ChatTabState extends State<ChatTab>
     return position.pixels >= position.maxScrollExtent - 240;
   }
 
-  Future<void> _loadOlderMessages() async {
-    if (_loadingOlderMessages || !_hasMoreOlderMessages) return;
-    final anchor = _chatScroll.capturePrependAnchor();
+  Future<bool> _loadOlderMessages({bool fromSearch = false}) async {
+    if (_loadingOlderMessages || !_hasMoreOlderMessages) return true;
+    final anchor = fromSearch ? null : _chatScroll.capturePrependAnchor();
+    final cubit = context.read<TeamCubit>();
     _loadingOlderMessages = true;
     if (mounted) setState(() {});
 
     try {
-      final loaded =
-          await context.read<TeamCubit>().loadOlderMessages(limit: 50);
+      final loaded = await cubit.loadOlderMessages(limit: 50);
+      if (!mounted || !identical(cubit, context.read<TeamCubit>())) return false;
       if (loaded.length < 50) {
         _hasMoreOlderMessages = false;
       }
-      await _chatScroll.restorePrependAnchor(anchor);
+      if (!_search.isSearching) await _chatScroll.restorePrependAnchor(anchor);
+      return true;
     } catch (_) {
       // Keep hasMore so a failed page load can be retried.
+      return false;
     } finally {
       _loadingOlderMessages = false;
       if (mounted) setState(() {});
@@ -955,7 +933,8 @@ class _ChatTabState extends State<ChatTab>
 
   // ➜ NEW: помощник для вызова RPC mark_read
   Future<void> _markReadSafely(String lastMsgId) async {
-    if (qaNoAutomaticWrites || !widget.isActive || _serverUnavailable) return;
+    if (qaNoAutomaticWrites || !widget.isActive || _serverUnavailable ||
+        _sessionUnavailable) return;
     try {
       final cubit = context.read<TeamCubit>();
       final teamId = cubit.state.team.id;
@@ -964,7 +943,7 @@ class _ChatTabState extends State<ChatTab>
       if (owner == null || message == null || message.id != lastMsgId) return;
       final route = ModalRoute.of(context);
       bool current() => mounted && widget.isActive && !_serverUnavailable &&
-          owner.current() &&
+          !_sessionUnavailable && owner.current() &&
           !cubit.isClosed && cubit.state.team.id == teamId && (route?.isCurrent ?? true);
       Future<String>? chat;
       Future<String> resolveChat() => chat ??= _getChatIdForTeam(teamId);
@@ -984,9 +963,26 @@ class _ChatTabState extends State<ChatTab>
     }
   }
 
+  bool Function() _captureAttachmentTarget() {
+    final owner = ChatFileAccess.userId;
+    final session = ChatFileAccess.currentSessionBinding;
+    final epoch = ChatFileAccess.generation;
+    final cubit = context.read<TeamCubit>();
+    final teamId = cubit.state.team.id;
+    // The photo choice completes before didChangeDependencies reflects the pop.
+    final route = ModalRoute.of(context);
+    return () => mounted && widget.isActive && (route?.isCurrent ?? true) && _canSend &&
+        !_selectingMessages && !_sessionUnavailable &&
+        owner != null && session != null &&
+        owner == ChatFileAccess.userId && session == ChatFileAccess.currentSessionBinding &&
+        epoch == ChatFileAccess.generation && identical(cubit, context.read<TeamCubit>()) &&
+        cubit.state.team.id == teamId;
+  }
+
   Future<void> _pickAndUploadFileForComposer() async {
+    final current = _captureAttachmentTarget();
     final file = await _fileService.pickFile();
-    if (file == null || !mounted) return;
+    if (file == null || !current()) return;
 
     final path = file.path;
     final lower = path.toLowerCase();
@@ -997,7 +993,7 @@ class _ChatTabState extends State<ChatTab>
         lower.endsWith('.webp');
     final attached = LocalAttach(
       path: path,
-      name: path.split('/').last,
+      name: path.split(RegExp(r'[\\/]')).last,
       mimeType: isImage
           ? (lower.endsWith('.png')
               ? 'image/png'
@@ -1010,11 +1006,7 @@ class _ChatTabState extends State<ChatTab>
       size: await file.length(),
       isImage: isImage,
     );
-    _att.add(attached);
-    final teamId = context.read<TeamCubit>().state.team.id;
-    final chatId = await _getChatIdForTeam(teamId);
-    // ignore: unawaited_futures
-    _att.upload(attached, teamId: teamId, chatId: chatId);
+    await _queueAndUploadAttachment(attached, guard: current);
   }
 
   Future<void> _queueAndUploadAttachments(List<LocalAttach> files,
@@ -1051,13 +1043,7 @@ class _ChatTabState extends State<ChatTab>
   }
 
   Future<void> _pasteFileFromClipboard() async {
-    final owner = ChatFileAccess.userId;
-    final session = ChatFileAccess.currentSessionBinding;
-    final epoch = ChatFileAccess.generation;
-    final teamId = context.read<TeamCubit>().state.team.id;
-    bool current() => mounted && owner != null && session != null &&
-        owner == ChatFileAccess.userId && session == ChatFileAccess.currentSessionBinding &&
-        epoch == ChatFileAccess.generation && context.read<TeamCubit>().state.team.id == teamId;
+    final current = _captureAttachmentTarget();
     if (!current()) return;
     try {
       await routeClipboardPaste<_ClipboardFilePayload>(
@@ -1463,22 +1449,22 @@ class _ChatTabState extends State<ChatTab>
   }
 
   Future<void> _initDraftAndForward() async {
-    if (!mounted || _currentChatId == null) return;
+    if (!mounted || _currentChatId == null || _sessionUnavailable) return;
     final teamId = _currentChatId!;
     final outbox = ForwardOutbox.capture(context);
     final restore = _restoreDraft();
     final owner = Supabase.instance.client.auth.currentUser?.id;
     final route = ModalRoute.of(context);
     final chatId = await _getChatIdForTeam(teamId);
-    if (!mounted || _currentChatId != teamId) return;
+    if (!mounted || _currentChatId != teamId || _sessionUnavailable) return;
     if (chatId.isNotEmpty) {
       _trackedChatId = chatId;
       _leaveActiveChat?.call();
       _leaveActiveChat = ActiveChatTracker.instance.enter(chatId, teamId: teamId, isCurrentRoute: () =>
-          mounted && widget.isActive && route?.isCurrent == true &&
+          mounted && !_sessionUnavailable && widget.isActive && route?.isCurrent == true &&
           owner != null && Supabase.instance.client.auth.currentUser?.id == owner);
     }
-    if (!await restore || !mounted || _currentChatId != teamId) return;
+    if (!await restore || !mounted || _currentChatId != teamId || _sessionUnavailable) return;
     await _consumeForwardOutboxIfAny(chatId, outbox, fromInitialization: true);
   }
 
@@ -2166,6 +2152,15 @@ class _ChatTabState extends State<ChatTab>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    if (_sessionUnavailable) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text('Сессия изменилась. Закройте и откройте чат снова.',
+              textAlign: TextAlign.center),
+        ),
+      );
+    }
     final mq = MediaQuery.of(context);
     final scale = mq.textScaleFactor.clamp(1.0, 1.2);
     final themed = Theme.of(context);
@@ -2222,9 +2217,9 @@ class _ChatTabState extends State<ChatTab>
             final newLastId = list.last.id;
             final changed = (newLastId != _lastRenderedLastId);
             _lastRenderedLastId = newLastId;
-            if (changed && _chatScroll.nearBottom()) {
+            if (changed && !_search.isSearching && _chatScroll.nearBottom()) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (!mounted) return;
+                if (!mounted || _search.isSearching) return;
                 _jumpToBottom();
                 _scheduleSeenCheck();
               });
@@ -2258,10 +2253,15 @@ class _ChatTabState extends State<ChatTab>
                   count: _selectedMessageIds.length,
                   onClose: _exitSelection,
                 ),
-              if (_search.isActive)
+              if (_search.isActive && !_selectingMessages && widget.isActive)
                 InlineSearchBar(
                   controller: _search,
-                  onClose: () => _search.setActive(false),
+                  onClose: () => setState(() => _search.setActive(false)),
+                  loadingEarlier: _loadingOlderMessages,
+                  // The shortest first page is the 50-row legacy fallback.
+                  searchEarlier: _hasMoreOlderMessages && state.chat.length >= 50
+                      ? () => _loadOlderMessages(fromSearch: true)
+                      : null,
                 )
               else if (!_selectingMessages &&
                   !_pinsCtl.hidden &&
@@ -2288,8 +2288,7 @@ class _ChatTabState extends State<ChatTab>
                     FocusScope.of(context).unfocus();
                     _forceSaveDraft();
                     if (_search.isActive) {
-                      _search.clear();
-                      _search.setActive(false);
+                      setState(() => _search.setActive(false));
                     }
                     if (_selectingMessages) {
                       _exitSelection();
@@ -2389,7 +2388,7 @@ class _ChatTabState extends State<ChatTab>
                           },
                         )),
                       ),
-                      if (_loadingOlderMessages)
+                      if (_loadingOlderMessages && !_search.isSearching)
                         const Positioned(
                           top: 8,
                           left: 0,
@@ -2402,7 +2401,7 @@ class _ChatTabState extends State<ChatTab>
                             ),
                           ),
                         ),
-                      if (_showJump)
+                      if (_showJump && !_search.isActive)
                         Positioned(
                           right: 12,
                           bottom: _selectingMessages ? 20 : jumpBottom,
@@ -2517,21 +2516,26 @@ class _ChatTabState extends State<ChatTab>
                       ));
                     },
                     onRetryFile: (ui) async {
+                      final current = _captureAttachmentTarget();
+                      if (!current()) return;
                       final local =
-                          _att.pending.firstWhere((f) => f.localId == ui.localId);
+                          _att.pending.where((f) => f.localId == ui.localId).firstOrNull;
+                      if (local == null) return;
                       final teamId = context.read<TeamCubit>().state.team.id;
                       if (const bool.fromEnvironment('CHAT_ATTACHMENT_SESSION_FENCE_QA') &&
                           _att.sessionInterrupted) {
                         final target = _att.ownedTargetForRetry(local);
-                        if (target != null) await _att.retry(local, teamId: teamId, chatId: target);
-                        if (mounted && _att.sessionInterrupted) {
+                        if (target != null) await _att.retry(local, teamId: teamId,
+                            chatId: target, canDispatch: current);
+                        if (current() && _att.sessionInterrupted) {
                           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
                               content: Text('Не удалось подтвердить сессию. Выбранный файл не удалён.')));
                         }
                         return;
                       }
                       final chatId = await _getChatIdForTeam(teamId);
-                      await _att.retry(local, teamId: teamId, chatId: chatId);
+                      if (!current() || chatId.isEmpty) return;
+                      await _att.retry(local, teamId: teamId, chatId: chatId, canDispatch: current);
                     },
                     onRemoveFile: (ui) {
                       if (ui.path == '__FG__') {
@@ -2547,13 +2551,7 @@ class _ChatTabState extends State<ChatTab>
                       }
                     },
                     onPickImage: () async {
-                      final owner = ChatFileAccess.userId;
-                      final epoch = ChatFileAccess.generation;
-                      final teamId = context.read<TeamCubit>().state.team.id;
-                      bool current() => mounted && owner != null &&
-                          ChatFileAccess.userId == owner &&
-                          ChatFileAccess.generation == epoch &&
-                          context.read<TeamCubit>().state.team.id == teamId;
+                      final current = _captureAttachmentTarget();
                       final compress = await choosePhotoSendMode(context);
                       if (compress == null || !current()) return;
                       final images = await _fileService.pickImages();
@@ -2581,27 +2579,31 @@ class _ChatTabState extends State<ChatTab>
                           .invokeMethod('TextInput.show');
                     },
                     onAttachFile: () async {
+                      final current = _captureAttachmentTarget();
                       final files = await _fileService.pickFiles();
+                      if (!current()) return;
                       final attachments = <LocalAttach>[];
                       for (final file in files) {
+                        final size = await file.length();
+                        if (!current()) return;
                         attachments.add(
                           LocalAttach(
                             path: file.path,
                             name: file.path.split(RegExp(r'[\\/]')).last,
                             mimeType: 'application/octet-stream',
-                            size: await file.length(),
+                            size: size,
                             isImage: false,
                           ),
                         );
                       }
-                      await _queueAndUploadAttachments(attachments);
+                      await _queueAndUploadAttachments(attachments, guard: current);
                     },
                     onPasteFile: _pasteFileFromClipboard,
                     onPinText: (text) => _pinsCtl.pinText(text),
                     onFind: () async {
                       // Показать ТОЛЬКО верхнюю строку поиска, без нижнего листа
                       FocusScope.of(context).unfocus();
-                      _search.setActive(true);
+                      if (mounted) setState(() => _search.setActive(true));
                     },
                     onPropose:
                         (title, description, link, due, attachments) async {
@@ -2701,6 +2703,7 @@ class _ChatTabState extends State<ChatTab>
   }
 
   Future<void> _handlePackageMenuAction(Message m, String action) async {
+    if (!mounted || _sessionUnavailable) return;
     if (!_canSend && action != 'Скопировать' && action != 'Выбрать') return;
     switch (action) {
       case 'Ответить':
@@ -2818,11 +2821,6 @@ class _ChatTabState extends State<ChatTab>
         status: _serverUnavailable
             ? ChatComposerGate.offlineReadOnlyStatus
             : 'Только чтение. Семестр завершён.',
-      );
-    }
-    if (_draftSeed?.matchesCurrentIdentity != true) {
-      return const ChatComposerGate.placeholder(
-        status: 'Сессия изменилась. Закройте и откройте чат снова.',
       );
     }
     if (_sendAccess == TeamChatSendAccess.readOnly) {

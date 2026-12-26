@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 Future<bool?> choosePhotoSendMode(BuildContext context) {
   return showModalBottomSheet<bool>(
     context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
     builder: (context) => SafeArea(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
+      child: ListView(shrinkWrap: true, primary: false, children: [
         const ListTile(title: Text('Как отправить изображение?')),
         ListTile(
           leading: const Icon(Icons.photo_outlined),

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../models/message.dart';
+import 'chat_dialog_guard.dart';
 
 /// Max length aligned with public.edit_own_message.
 const int kChatMessageMaxLength = 4096;
@@ -53,17 +54,28 @@ Future<bool> showEditMessageDialog(
   BuildContext context, {
   required String initialText,
   required Future<void> Function(String text) onSave,
-}) async =>
-    await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) =>
-          _EditMessageDialog(initialText: initialText, onSave: onSave),
-    ) ??
-    false;
+}) async {
+  final guard = ChatDialogGuard.capture(context);
+  if (!guard.isCurrent) return false;
+  final saved = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => guard.wrap(_EditMessageDialog(
+      initialText: initialText,
+      onSave: onSave,
+      guard: guard,
+    )),
+  );
+  return guard.isCurrent && saved == true;
+}
 
 class _EditMessageDialog extends StatefulWidget {
-  const _EditMessageDialog({required this.initialText, required this.onSave});
+  const _EditMessageDialog({
+    required this.initialText,
+    required this.onSave,
+    required this.guard,
+  });
+  final ChatDialogGuard guard;
   final String initialText;
   final Future<void> Function(String text) onSave;
   @override
@@ -89,7 +101,7 @@ class _EditMessageDialogState extends State<_EditMessageDialog> {
   }
 
   Future<void> _submit() async {
-    if (_saving) return;
+    if (!mounted || _saving || !widget.guard.isCurrent) return;
     final text = _controller.text.trim();
     if (text.isEmpty) {
       setState(() => _localError = 'Текст не может быть пустым');
@@ -100,7 +112,7 @@ class _EditMessageDialogState extends State<_EditMessageDialog> {
       return;
     }
     if (text == widget.initialText.trim()) {
-      Navigator.of(context).pop(false);
+      widget.guard.close(context, false);
       return;
     }
     setState(() {
@@ -109,10 +121,10 @@ class _EditMessageDialogState extends State<_EditMessageDialog> {
     });
     try {
       await widget.onSave(text);
-      if (mounted) Navigator.of(context).pop(true);
+      if (mounted) widget.guard.close(context, true);
     } catch (error, stack) {
       debugPrint('[editOwnMessage] $error\n$stack');
-      if (!mounted) return;
+      if (!mounted || !widget.guard.isCurrent) return;
       setState(() {
         _saving = false;
         _localError = friendlyEditMessageError(error);
@@ -150,7 +162,7 @@ class _EditMessageDialogState extends State<_EditMessageDialog> {
         actions: [
           TextButton(
               onPressed:
-                  _saving ? null : () => Navigator.of(context).pop(false),
+                  _saving ? null : () => widget.guard.close(context, false),
               child: const Text('Отмена')),
           FilledButton(
               onPressed: _saving ? null : _submit,

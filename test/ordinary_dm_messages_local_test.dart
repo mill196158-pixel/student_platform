@@ -16,6 +16,8 @@ import 'package:student_platform/src/ui/chats/core/chat_message_cache_store.dart
 import 'package:student_platform/src/ui/chats/data/dm_api.dart';
 import 'package:student_platform/src/ui/chats/direct_chat_screen.dart';
 import 'package:student_platform/src/ui/learning/tabs/chat/messages/chat_message_list.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/search/inline_search_bar.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/search/search_highlight.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:web_socket_channel/io.dart';
 
@@ -31,6 +33,7 @@ class _LocalTransport extends http.BaseClient {
   final firstPageReceived = Completer<void>();
   final releasePage = Completer<void>();
   int sends = 0;
+  final historyCursors = <String>[];
   bool offlineSend = false;
   bool disconnected = false;
   bool loseAcknowledgement = false;
@@ -42,6 +45,10 @@ class _LocalTransport extends http.BaseClient {
     if (request.url.origin != _origin)
       throw StateError('Local test service required');
     if (disconnected) throw const SocketException('Student is offline');
+    if (request is http.Request && request.url.path.endsWith('/rpc/get_chat_messages_page')) {
+      final cursor = (jsonDecode(request.body) as Map)['p_before_id'];
+      if (cursor is String) historyCursors.add(cursor);
+    }
     final isSend = request.url.path.endsWith('/rpc/send_dm_message_once');
     final delay = isSend && ++sends == 1;
     if (isSend && offlineSend) {
@@ -230,6 +237,48 @@ void main() {
           await tester.pump(const Duration(milliseconds: 350));
         }
 
+        if (Platform.environment['STUDENT_DM_HISTORY'] == '1') {
+          allowRealtime.complete();
+          await open();
+          ChatMessageList history() =>
+              tester.widget<ChatMessageList>(find.byType(ChatMessageList));
+          await until(() => DmApi.viewStateFor(chat).hasSnapshot &&
+              history().messages.isNotEmpty, 'No first page of personal history');
+          final initial = history().messages;
+          expect(initial.length, lessThan(120));
+          expect(initial.any((m) => m.text.startsWith('Аудитория')), isFalse);
+          expect(initial.map((m) => m.at).toSet(), hasLength(1));
+          await tester.tap(find.descendant(
+              of: find.byType(AppBar), matching: find.byIcon(Icons.more_horiz)));
+          await until(() => find.text('Поиск сообщений').hitTestable().evaluate().isNotEmpty,
+              'History search not accessible');
+          await tester.tap(find.text('Поиск сообщений'));
+          final bar = find.byType(InlineSearchBar);
+          final input = find.descendant(of: bar, matching: field);
+          await until(() => input.hitTestable().evaluate().isNotEmpty, 'Search not open');
+          await tester.enterText(input, 'аудитория 305');
+          final more = find.text('Искать в более ранних сообщениях').hitTestable();
+          final count = ((120 - initial.length) / 50).ceil();
+          for (var i = 0; i < count; i++) {
+            await until(() => more.evaluate().isNotEmpty, 'Earlier page not reachable');
+            final before = history().messages;
+            final firstId = (before.map((m) => m.id).toList()..sort()).first;
+            await tester.tap(more);
+            await until(() => transport.historyCursors.length > i, 'No page request');
+            expect(transport.historyCursors[i], firstId);
+            await until(() => history().messages.length > before.length,
+                'Page did not advance beyond messages sharing a timestamp');
+          }
+          await until(() => find.text('Аудитория 305 $tag').hitTestable().evaluate().isNotEmpty,
+              'Oldest message was not visible after searching its page');
+          expect(history().messages.map((m) => m.id).toSet(), hasLength(120));
+          expect(transport.historyCursors, hasLength(count));
+          expect(find.text('1/1'), findsOneWidget);
+          expect(more, findsNothing);
+          expect(transport.sends, 0);
+          debugPrint('PASS DM oldest of 120 reached through $count pages with 119 identical timestamps');
+          return;
+        }
         await open();
         await until(() => transport.firstPageReceived.isCompleted,
             'The initial history request did not reach PostgREST');
@@ -336,6 +385,8 @@ void main() {
             'Quoted message did not appear');
         final replyId = (await page())
             .singleWhere((row) => row['text'] == quote)['id'] as String;
+        const unfinished = 'Обсудим после пары?';
+        await tester.enterText(field, unfinished);
         await action(replyId, quote, 'Изменить');
         await until(() => find.text('Редактирование').evaluate().isNotEmpty,
             'Inline editing did not open');
@@ -346,6 +397,11 @@ void main() {
                 r['edited_at'] != null &&
                 r['reply_to_id'] == incomingId),
             'The edit was not persisted');
+        await until(() => find.text('Редактирование').evaluate().isEmpty,
+            'Editing did not finish after the server confirmed the change');
+        expect(tester.widget<EditableText>(field).controller.text, unfinished);
+        expect((await page()).where((r) => r['text'] == unfinished), isEmpty);
+        debugPrint('PASS DM saved edit kept the unsent draft and the server quote');
         await closeChat();
         await open();
         await until(
@@ -415,6 +471,82 @@ void main() {
           expect(messages().hoveredMessageId, isNot(other));
           await until(() => messages().hoveredMessageId == null, 'Quote highlight did not clear');
           debugPrint('PASS E2E-038 tapped an actual quote and highlighted only the original author ID');
+
+          // The student is drafting a reply and wants to check which of two
+          // identical messages came first. Keep the draft intact.
+          const draft = 'Сначала уточню аудиторию';
+          await tester.enterText(field, draft);
+          final bar = find.byType(InlineSearchBar);
+          final query = find.descendant(of: bar, matching: field);
+          Finder control(IconData icon) =>
+              find.descendant(of: bar, matching: find.byIcon(icon));
+          Future<void> startSearch() async {
+            await tester.tap(find.descendant(
+                of: find.byType(AppBar), matching: find.byIcon(Icons.more_horiz)));
+            await until(() => find.text('Поиск сообщений').hitTestable().evaluate().isNotEmpty,
+                'The search menu was not reachable');
+            await tester.tap(find.text('Поиск сообщений'));
+            await until(() => query.hitTestable().evaluate().isNotEmpty,
+                'No search input after tapping the menu item');
+            await tester.pump(const Duration(milliseconds: 350));
+            expect(tester.widget<EditableText>(query).controller.text, isEmpty);
+          }
+
+          await startSearch();
+          await tester.enterText(query, '  ОДИНАКОВЫЙ текст  ');
+          await tester.pump(const Duration(milliseconds: 450));
+          expect(find.text('1/2'), findsOneWidget,
+              reason: 'Results must update without a new message or a screen refresh');
+          expect(messages().search.currentTargetId, other);
+          await tester.tap(control(Icons.keyboard_arrow_up));
+          await until(() => row(original).hitTestable().evaluate().isNotEmpty &&
+              find.text('2/2').evaluate().isNotEmpty, 'Older result did not come into view');
+          expect(messages().search.currentTargetId, original);
+          final recent = await write(peer, 'third-twin', twin);
+          await until(() => find.text('3/3').evaluate().isNotEmpty,
+              'Incoming message changed the selected search result');
+          expect(messages().search.currentTargetId, original);
+          expect(row(original).hitTestable(), findsOneWidget);
+          await tester.tap(control(Icons.keyboard_arrow_up));
+          await until(() => row(recent).hitTestable().evaluate().isNotEmpty &&
+              find.text('1/3').evaluate().isNotEmpty, 'Newest result did not come into view');
+          expect(messages().search.currentTargetId, recent);
+          await tester.tap(control(Icons.keyboard_arrow_down));
+          await until(() => row(original).hitTestable().evaluate().isNotEmpty &&
+              find.text('3/3').evaluate().isNotEmpty, 'Reverse search did not wrap');
+          await tester.enterText(query, 'ыъ ьъ');
+          await tester.pump();
+          expect(messages().search.currentTargetId, isEmpty);
+          expect(messages().search.total.value, 0);
+          await tester.enterText(query, 'между цитатой');
+          await tester.pump();
+          expect(messages().search.total.value, 16);
+          await tester.tap(control(Icons.close));
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(bar, findsNothing);
+          expect(tester.widget<EditableText>(field).controller.text, draft);
+          await startSearch();
+          await tester.enterText(query, 'Одинаковый');
+          await until(() => row(recent).hitTestable().evaluate().isNotEmpty &&
+              find.text('1/3').evaluate().isNotEmpty, 'Same search did not reopen');
+          await tester.pump(const Duration(milliseconds: 400));
+          await action(recent, twin, 'Выбрать');
+          expect(find.text('Выбрано 1'), findsOneWidget);
+          expect(bar, findsNothing);
+          expect(find.byWidgetPredicate((w) => w is SearchHighlight && w.active),
+              findsNothing, reason: 'Do not draw a second highlight during selection');
+          await tester.binding.handlePopRoute();
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(find.text('Выбрано 1'), findsNothing);
+          expect(tester.widget<EditableText>(query).controller.text, 'Одинаковый');
+          expect(messages().search.currentTargetId, recent);
+          await tester.binding.handlePopRoute();
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(bar, findsNothing);
+          expect(find.byType(DirectChatScreen), findsOneWidget);
+          expect(tester.widget<EditableText>(field).controller.text, draft);
+          expect((await page()).where((r) => r['text'] == draft), isEmpty);
+          debugPrint('PASS DM search: duplicate IDs, live insert, arrows, empty, reopen and draft');
         }
         final lost = 'Повтор $tag';
         transport.offlineSend = true;

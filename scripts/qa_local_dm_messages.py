@@ -3,6 +3,7 @@
 Run: python scripts/qa_local_dm_messages.py FIRST.json SECOND.json
 The minimal local fixture borrows chat RPCs for the duration of the test.
 Use --prepared when the DM functions, pair table and Realtime are already installed.
+Use --history to exercise equal-timestamp pagination in the message search.
 """
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -158,15 +159,35 @@ def dm_schema(users):
         """)
 
 
-def run(paths, users, *, hold_page=False):
+def run(paths, users, *, hold_page=False, history=False):
     a, b = users
     pair = f"a=least('{a}'::uuid,'{b}'::uuid) and b=greatest('{a}'::uuid,'{b}'::uuid)"
     if value(f"select chat_id from public.dm_pairs where {pair};"):
         raise ValueError("Use two disposable students with no existing direct conversation")
     marker = uuid4().hex
     env = dict(os.environ, STUDENT_ORDINARY_DM_CONFIGS=json.dumps([str(p) for p in paths]),
-               STUDENT_DM_MARKER=marker, STUDENT_DM_HOLD_PAGE="1" if hold_page else "0")
+               STUDENT_DM_MARKER=marker, STUDENT_DM_HOLD_PAGE="1" if hold_page else "0",
+               STUDENT_DM_HISTORY="1" if history else "0")
     try:
+        if history:
+            if list(users) != qa_accounts(paths):
+                raise ValueError("Use only the local pair for the search journey")
+            chat_id = uuid4()
+            first, second = sorted(users)
+            sql(f"""
+              begin;
+              insert into public.chats(id,type) values('{chat_id}','dm');
+              insert into public.dm_pairs(a,b,chat_id) values('{first}','{second}','{chat_id}');
+              insert into public.chat_members(chat_id,user_id)
+                values('{chat_id}','{a}'),('{chat_id}','{b}');
+              insert into public.messages(chat_id,author_id,body,content,msg_type,created_at)
+                select '{chat_id}','{b}',txt,txt,'text',now()-interval '1 day'
+                from (select 'Лекция '||i||' {marker}' as txt from generate_series(1,119) i) s;
+              insert into public.messages(chat_id,author_id,body,content,msg_type,created_at)
+                values('{chat_id}','{b}','Аудитория 305 {marker}','Аудитория 305 {marker}',
+                       'text',now()-interval '2 days');
+              commit;
+            """)
         return subprocess.call(["flutter.bat" if os.name == "nt" else "flutter", "test", "--no-pub",
                                 "--reporter=expanded", "--dart-define=SUPABASE_URL=http://127.0.0.1:55321",
                                 "test/ordinary_dm_messages_local_test.dart"], cwd=ROOT, env=env)
@@ -193,12 +214,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("accounts", type=Path, nargs=2)
     parser.add_argument("--prepared", action="store_true")
+    parser.add_argument("--history", action="store_true")
     args = parser.parse_args()
     paths = [p.resolve(strict=True) for p in args.accounts]
     users = qa_accounts(paths)
     with (nullcontext() if args.prepared else chat_journey_rpcs()), (
         nullcontext() if args.prepared else dm_schema(users)
     ):
+        if args.history:
+            raise SystemExit(run(paths, users, history=True))
         for hold_page in (False, True):
             print("Testing Realtime join with initial history " +
                   ("in flight" if hold_page else "already displayed"), flush=True)

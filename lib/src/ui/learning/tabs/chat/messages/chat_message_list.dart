@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' as services;
 import 'package:flutter_chat_reactions/flutter_chat_reactions.dart' as fcr;
 import 'package:lottie/lottie.dart';
 import '../../../models/message.dart';
+import '../chat_dialog_guard.dart';
 import '../date_separator.dart';
 import '../swipe_to_reply.dart';
 import '../search/chat_search_controller.dart';
@@ -551,7 +552,7 @@ class ChatMessageList extends StatelessWidget {
                               enabled: !selectingMessages,
                               onReply: () => onReply(m),
                               child: SearchHighlight(
-                                active: search.isActive,
+                                active: search.isActive && !selectingMessages,
                                 isCurrent: m.id == search.currentTargetId,
                                 onTap: () {
                                   final key = messageKeys[m.id];
@@ -1041,6 +1042,8 @@ class _ChatMessageInteractionWrapper extends StatelessWidget {
     required ValueListenable<Offset?> dragPosition,
     required ValueListenable<int> dragRelease,
   }) {
+    final guard = ChatDialogGuard.capture(context);
+    if (!guard.isCurrent) return Future<void>.value();
     final menuItems = _buildMenuItems();
 
     return showGeneralDialog<void>(
@@ -1106,14 +1109,14 @@ class _ChatMessageInteractionWrapper extends StatelessWidget {
             );
 
         void commitMenuAction(String label) {
-          if (actionCommitted) return;
+          if (actionCommitted || !guard.isCurrent) return;
           actionCommitted = true;
           dismissDialogOnly();
           onMenuAction?.call(label);
         }
 
         void commitReaction(String emoji) {
-          if (actionCommitted) return;
+          if (actionCommitted || !guard.isCurrent) return;
           actionCommitted = true;
           dismissDialogOnly();
           onReactionSelected(emoji);
@@ -1127,7 +1130,7 @@ class _ChatMessageInteractionWrapper extends StatelessWidget {
               dragRelease: dragRelease,
               onTap: (item) => commitMenuAction(item.label),
             ));
-        return _PackageActionsDialogShell(
+        final menu = _PackageActionsDialogShell(
           onBackdropTap: () {
             if (actionCommitted) return;
             dismissDialogOnly();
@@ -1187,6 +1190,7 @@ class _ChatMessageInteractionWrapper extends StatelessWidget {
             ),
           ),
         );
+        return guard.wrap(menu);
       },
       transitionBuilder: (context, animation, secondaryAnimation, child) {
         return FadeTransition(

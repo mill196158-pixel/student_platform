@@ -201,6 +201,14 @@ class _ComposerState extends State<Composer> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final preview = widget.isPreview;
+    // Preserve the user's text scale and the 48px baseline on small phones.
+    // Avoid Material's extra horizontal padding around the two 44px actions.
+    final compact = MediaQuery.sizeOf(context).width < 350;
+    final sideGap = compact ? 4.0 : 8.0;
+    final attachmentStyle = IconButton.styleFrom(
+      fixedSize: _attachmentSize,
+      tapTargetSize: compact ? MaterialTapTargetSize.shrinkWrap : null,
+    );
     final visibleAttachedFiles = widget.attachedFiles
         .where((file) => file.path != '__FG__')
         .toList(growable: false);
@@ -325,7 +333,7 @@ class _ComposerState extends State<Composer> {
               children: [
                 if (preview) _previewPlus(theme.colorScheme)
                 else if (widget.leftButton != null) widget.leftButton!,
-                if (preview || widget.leftButton != null) const SizedBox(width: 8),
+                if (preview || widget.leftButton != null) SizedBox(width: sideGap),
                 Expanded(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
@@ -462,8 +470,7 @@ class _ComposerState extends State<Composer> {
                               if (preview || widget.onAttachFile != null)
                                 IconButton(
                                   icon: const Icon(Icons.attach_file_rounded),
-                                  style: IconButton.styleFrom(
-                                      fixedSize: _attachmentSize),
+                                  style: attachmentStyle,
                                   constraints: const BoxConstraints.tightFor(
                                       width: 44, height: Composer.controlSize),
                                   padding: EdgeInsets.zero,
@@ -472,8 +479,7 @@ class _ComposerState extends State<Composer> {
                                 ),
                               IconButton(
                                 icon: const Icon(Icons.image_outlined),
-                                style: IconButton.styleFrom(
-                                    fixedSize: _attachmentSize),
+                                style: attachmentStyle,
                                 constraints: const BoxConstraints.tightFor(
                                     width: 44, height: Composer.controlSize),
                                 padding: EdgeInsets.zero,
@@ -487,7 +493,7 @@ class _ComposerState extends State<Composer> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                SizedBox(width: sideGap),
                 SizedBox.square(
                   dimension: Composer.controlSize,
                   child: DecoratedBox(

@@ -451,10 +451,15 @@ void main() {
     expect(find.text('Неполное вложение'), findsWidgets);
     expect(find.text('Выбрано 1'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
-    final delayed = _Service('delayed-source', [])..ensureGate = Completer<String>();
+    final delayed = _Service('delayed-source', [
+      Message(id: 'old-owner', chatId: 'delayed-source', authorId: uid,
+          authorLogin: 'test', authorName: 'Автор', text: 'История первого аккаунта',
+          at: DateTime.now().toUtc()),
+    ])..ensureGate = Completer<String>();
     await tester.pumpWidget(AuthSessionScopeHost(child: MaterialApp(
         home: UnifiedChatScreen(service: delayed, title: 'Ожидание'))));
     await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('История первого аккаунта'), findsOneWidget);
     final currentClient = Supabase.instance.client;
     final savedSession = currentClient.auth.currentSession!.toJson();
     final nowForB = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -471,12 +476,17 @@ void main() {
         'app_metadata': {}, 'user_metadata': {}, 'created_at': '2026-01-01T00:00:00Z'},
     })));
     await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('История первого аккаунта'), findsNothing);
+    expect(find.text('Сессия изменилась. Откройте чат снова.'), findsOneWidget);
     delayed.ensureGate!.complete('delayed-source');
     for (var i = 0; i < 12; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
       await tester.pump(const Duration(milliseconds: 40));
     }
-    expect(find.text('Не удалось открыть чат. Повторить'), findsOneWidget);
+    expect(find.text('Сессия изменилась. Откройте чат снова.'), findsOneWidget);
+    expect(find.text('История первого аккаунта'), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byTooltip('Повторить проверку отправки'), findsNothing);
     expect(await AccountDraftStore().read(SupabaseConfig.url, uidB, 'delayed-source', () => true), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(() => currentClient.auth.setInitialSession(jsonEncode(savedSession)));

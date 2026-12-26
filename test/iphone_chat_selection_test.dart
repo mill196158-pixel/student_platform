@@ -197,6 +197,46 @@ void main() {
             const MethodChannel('com.llfbandit.app_links/events'), null);
   });
 
+  testWidgets('system Back leaves multi-selection before leaving the conversation',
+      (tester) async {
+    final scroll = ScrollController();
+    final search = ChatSearchController();
+    final actions = <Object>[];
+    addTearDown(scroll.dispose);
+    addTearDown(search.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.light().data,
+      home: Builder(
+        builder: (context) => TextButton(
+          onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => _ChatFixture(
+              messages: [_message(1, 'peer', _peer), _message(2, 'me', _lastOwn)],
+              scrollController: scroll,
+              search: search,
+              actions: actions,
+            ),
+          )),
+          child: const Text('Переписка'),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('Переписка'));
+    await tester.pumpAndSettle();
+    await _selectThroughMenu(tester, _peer);
+    await tester.tapAt(tester.getCenter(find.text(_lastOwn)));
+    await tester.pumpAndSettle();
+    expect(find.text('Выбрано 2'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(TopSelectionBar), findsNothing);
+    expect(find.text(_lastOwn), findsOneWidget);
+    expect(find.text(_peer), findsOneWidget);
+    expect(actions, isEmpty);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Переписка'), findsOneWidget);
+  });
+
   for (final (label, width, brightness, scale) in [
     ('light', 390.0, Brightness.light, 1.0),
     ('dark-compact', 320.0, Brightness.dark, 1.4),

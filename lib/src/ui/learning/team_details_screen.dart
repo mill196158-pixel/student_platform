@@ -376,7 +376,6 @@ class _Body extends StatefulWidget {
   final bool readOnly;
   final String? highlightMessageId;
   const _Body({
-    super.key,
     this.initialTabIndex = 1,
     this.readOnly = false,
     this.highlightMessageId,
@@ -390,6 +389,7 @@ class _BodyState extends State<_Body> with SingleTickerProviderStateMixin {
   late final TabController _tabController;
   late int _activeTabIndex;
   bool _selecting = false;
+  int _searchRequest = 0;
   String? _fileMessageId;
   int _fileMessageRequest = 0;
 
@@ -451,7 +451,12 @@ class _BodyState extends State<_Body> with SingleTickerProviderStateMixin {
                 leading: const _RoundBackButton(),
                 trailing: showAssignmentsActions
                     ? const AssignmentsViewModeButton()
-                    : _TeamChatHeaderActions(team: team),
+                    : _TeamChatHeaderActions(
+                        team: team,
+                        onSearch: _activeTabIndex == 1
+                            ? () => setState(() => _searchRequest++)
+                            : null,
+                      ),
               ),
             ),
             const SizedBox(height: _kTabsTopGap),
@@ -515,6 +520,7 @@ class _BodyState extends State<_Body> with SingleTickerProviderStateMixin {
                   ChatTab(
                     key: ValueKey(team.id),
                     isActive: _activeTabIndex == 1,
+                    searchRequest: _searchRequest,
                     onSelectingChanged: (v) => setState(() => _selecting = v),
                     readOnly: widget.readOnly,
                     highlightMessageId: _fileMessageId ?? widget.highlightMessageId,
@@ -533,9 +539,10 @@ class _BodyState extends State<_Body> with SingleTickerProviderStateMixin {
 
 /// Group chat: direct Info + Members. Subject chat: modern schedule-style ⋯.
 class _TeamChatHeaderActions extends StatelessWidget {
-  const _TeamChatHeaderActions({required this.team});
+  const _TeamChatHeaderActions({required this.team, this.onSearch});
 
   final Team team;
+  final VoidCallback? onSearch;
 
   void _openInfo(BuildContext context) {
     showTeamChatNoticeSheet(context: context, teamId: team.id);
@@ -582,14 +589,29 @@ class _TeamChatHeaderActions extends StatelessWidget {
     return PopupMenuButton<String>(
       tooltip: 'Ещё',
       onSelected: (value) {
+        if (!context.mounted) return;
+        if (value == 'search') onSearch?.call();
         if (value == 'notice') _openInfo(context);
         if (value == 'members') _openMembers(context);
       },
       position: PopupMenuPosition.under,
       offset: const Offset(0, 10),
       constraints: const BoxConstraints(minWidth: 244),
-      itemBuilder: (ctx) => const [
-        PopupMenuItem(
+      itemBuilder: (ctx) => [
+        if (onSearch != null) ...const [
+          PopupMenuItem(
+            value: 'search',
+            height: 58,
+            padding: EdgeInsets.symmetric(horizontal: 8),
+            child: _TeamMenuItem(
+              icon: Icons.search_rounded,
+              title: 'Поиск по чату',
+              subtitle: 'Сообщения, авторы и файлы',
+            ),
+          ),
+          PopupMenuDivider(height: 8),
+        ],
+        const PopupMenuItem(
           value: 'notice',
           height: 58,
           padding: EdgeInsets.symmetric(horizontal: 8),
@@ -599,8 +621,8 @@ class _TeamChatHeaderActions extends StatelessWidget {
             subtitle: 'Общая доска для группы',
           ),
         ),
-        PopupMenuDivider(height: 8),
-        PopupMenuItem(
+        const PopupMenuDivider(height: 8),
+        const PopupMenuItem(
           value: 'members',
           height: 58,
           padding: EdgeInsets.symmetric(horizontal: 8),
@@ -872,7 +894,7 @@ class _TeamHeader extends StatelessWidget {
 // Компактные табы с фиксированной высотой
 class _MiniTab extends StatelessWidget {
   final String text;
-  const _MiniTab(this.text, {super.key});
+  const _MiniTab(this.text);
 
   @override
   Widget build(BuildContext context) {

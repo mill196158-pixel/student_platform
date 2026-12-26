@@ -17,6 +17,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
 import 'package:student_platform/src/core/auth_session_scope.dart';
 import 'package:student_platform/src/core/auth_session_scope_host.dart';
+import 'package:student_platform/src/core/app_connection_status.dart';
 import 'package:student_platform/src/config/supabase_config.dart';
 import 'package:student_platform/src/ui/chats/core/i_chat_service.dart';
 import 'package:student_platform/src/ui/chats/core/forward_payload.dart';
@@ -774,6 +775,8 @@ void main() {
     })));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('Первый A'), findsNothing);
+    expect(find.text(message.text), findsNothing,
+        reason: 'a draft save in progress must not keep the old history visible');
     expect(await accountDraft.read(SupabaseConfig.url, otherUid, team.id, () => true), isNull);
     await tester.pumpWidget(app(const ValueKey('account-race-b')));
     for (var i = 0; i < 10; i++) {
@@ -804,10 +807,12 @@ void main() {
         authEvents: seedEvents.stream);
     const seedTeam = Team(id: seedTeamId, name: 'Seed', teacher: '', groupCode: '', icon: 'S');
     final seedCubit = TeamCubit(seedTeam, repository: _Repo());
-    seedCubit.emit(const TeamState(team: seedTeam, chatHasSnapshot: true));
+    seedCubit.emit(TeamState(team: seedTeam, chatHasSnapshot: true, chat: [message]));
     await tester.pumpWidget(AuthSessionScopeHost(createScope: () => delayedScope,
         child: MaterialApp(home: BlocProvider.value(value: seedCubit,
           child: const Scaffold(body: ChatTab())))));
+    await tester.pump();
+    expect(find.text(message.text), findsOneWidget);
     await tester.runAsync(() => client.auth.setInitialSession(jsonEncode({
       'access_token': otherToken, 'refresh_token': 'other', 'token_type': 'bearer',
       'expires_at': now + 3600, 'user': {'id': otherUid, 'aud': 'authenticated',
@@ -820,11 +825,25 @@ void main() {
     }
     expect(find.byType(TextField), findsNothing,
         reason: 'a route opened under A must not accept unsavable input under B');
+    expect(find.text(message.text), findsNothing);
     expect(await accountDraft.read(SupabaseConfig.url, otherUid, seedTeam.id, () => true), isNull);
     expect(find.text('Сессия изменилась. Закройте и откройте чат снова.'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pumpWidget(AuthSessionScopeHost(child: MaterialApp(
-        home: BlocProvider.value(value: seedCubit, child: const Scaffold(body: ChatTab())))));
+    final newMessage = message.copyWith(text: 'Переписка нового студента');
+    seedCubit.emit(TeamState(team: seedTeam, chatHasSnapshot: true, chat: [newMessage]));
+    var selecting = false;
+    var reachable = true;
+    await tester.pumpWidget(AuthSessionScopeHost(
+      child: AppConnectionStatusHost(
+        probe: () async => reachable,
+        child: MaterialApp(
+          home: BlocProvider.value(
+            value: seedCubit,
+            child: Scaffold(body: ChatTab(onSelectingChanged: (v) => selecting = v)),
+          ),
+        ),
+      ),
+    ));
     for (var i = 0; i < 15 && find.byType(TextField).evaluate().isEmpty; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
       await tester.pump(const Duration(milliseconds: 40));
@@ -832,13 +851,50 @@ void main() {
     expect(find.byType(TextField), findsWidgets,
         reason: 'a newly opened route may bind to the new account');
     expect(find.text('Восстановить прежний черновик'), findsNothing);
+    await tester.enterText(find.byType(TextField).last, 'Ответ Б');
+    await tester.pump(const Duration(milliseconds: 400));
+    final refreshed = client.auth.currentSession!.toJson()
+      ..['access_token'] = '${otherToken.substring(0, otherToken.lastIndexOf('.'))}.new';
+    await tester.runAsync(() => client.auth.setInitialSession(jsonEncode(refreshed)));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(client.auth.currentSession!.accessToken, isNot(otherToken));
+    expect(find.text('Ответ Б'), findsOneWidget);
+    final connection = AppConnectionStatusHost.maybeRead(tester.element(find.byType(ChatTab)))!;
+    reachable = false;
+    await connection.refresh();
+    await tester.pump();
+    expect(find.text(newMessage.text), findsOneWidget);
+    expect(find.text('Ответ Б'), findsOneWidget);
+    expect(find.byType(TextField).hitTestable(), findsNothing);
+    reachable = true;
+    await connection.refresh();
+    for (var i = 0; i < 30 && find.byType(TextField).hitTestable().evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    expect(find.byType(TextField).hitTestable(), findsOneWidget);
+    expect(find.text('Ответ Б'), findsOneWidget);
+    await tester.longPress(find.text(newMessage.text));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Выбрать').last);
+    await tester.pumpAndSettle();
+    expect(selecting, isTrue);
+    expect(find.text('Выбрано 1'), findsOneWidget);
     await tester.runAsync(() => client.auth.signOut(scope: SignOutScope.local));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(selecting, isFalse);
+    expect(find.text('Выбрано 1'), findsNothing);
+    expect(find.text(newMessage.text), findsNothing);
+    expect(find.text('Ответ Б'), findsNothing);
+    expect(find.text('Сессия изменилась. Закройте и откройте чат снова.'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(AuthSessionScopeHost(child: MaterialApp(
         home: BlocProvider.value(value: seedCubit, child: const Scaffold(body: ChatTab())))));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.byType(TextField), findsNothing,
         reason: 'a route opened without an owner must not accept unsavable input');
+    expect(find.text(newMessage.text), findsNothing);
     expect(find.text('Сессия изменилась. Закройте и откройте чат снова.'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await seedCubit.close();

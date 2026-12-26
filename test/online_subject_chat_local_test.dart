@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:student_platform/src/ui/learning/state/team_cubit.dart';
+import 'package:student_platform/src/ui/learning/tabs/chat/search/inline_search_bar.dart';
 import 'package:flutter/services.dart';
 import 'package:student_platform/src/services/push/push_navigation.dart';
 import 'package:student_platform/src/services/push/push_payload.dart';
@@ -34,6 +35,7 @@ class _LocalTransport extends http.BaseClient {
   Completer<void>? beforeSourceRead;
   int sourceRequests = 0;
   int olderFailures = 0;
+  int olderRequests = 0;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -51,6 +53,7 @@ class _LocalTransport extends http.BaseClient {
     if (request is http.Request &&
         request.url.path.endsWith('/get_chat_messages_page')) {
       final body = jsonDecode(request.body) as Map;
+      if (body['p_before_at'] != null) olderRequests++;
       if (failOlder && body['p_before_at'] != null) {
         olderFailures++;
         throw const SocketException('Interrupted older page');
@@ -230,6 +233,52 @@ void main() {
       await Supabase.instance.dispose();
       print(
           'PASS 037 PushNavigation delivered an actual data payload to the open subject route; one Back returned to materials. Transport delivery independent.');
+      return;
+    }
+    if (ids['uiSearch'] == true) {
+      final cubit = tester.element(find.text(body).first).read<TeamCubit>();
+      expect(cubit.state.chat, hasLength(100));
+      final source = 'Older source: ${ids['chat']}';
+      expect(cubit.state.chat.any((m) => m.id == ids['older']), isFalse);
+      // Opening history must work even if sending has not been authorised.
+      final menu = find.byTooltip('Ещё').hitTestable();
+      await waitFor(menu);
+      await tester.tap(menu);
+      final search = find.text('Поиск по чату');
+      await waitFor(search);
+      await tester.ensureVisible(search);
+      await waitFor(search.hitTestable());
+      await tester.tap(search);
+      final bar = find.byType(InlineSearchBar);
+      final query = find.descendant(of: bar, matching: find.byType(TextField));
+      await waitFor(query);
+      await tester.enterText(query, 'older source');
+      final more = find.text('Искать в более ранних сообщениях');
+      await waitFor(more.hitTestable());
+      expect(transport.olderRequests, 0);
+      transport.failOlder = true;
+      await tester.tap(more);
+      final retry = find.text('Не удалось загрузить. Повторить');
+      await waitFor(retry.hitTestable());
+      expect(transport.olderFailures, 1);
+      expect(cubit.state.chat, hasLength(100));
+      transport.failOlder = false;
+      await tester.tap(retry);
+      await tester.tap(retry);
+      await waitFor(find.text(source).hitTestable());
+      expect(find.text('1/1'), findsOneWidget);
+      expect(tester.widget<InlineSearchBar>(bar).controller.currentTargetId, ids['older']);
+      expect(cubit.state.chat.map((m) => m.id).toSet(), hasLength(123));
+      expect(transport.olderRequests, 2);
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(bar, findsNothing);
+      expect(find.byType(TeamDetailsScreen), findsOneWidget);
+      expect(find.text(source).hitTestable(), findsOneWidget);
+      print('PASS subject search: 100 loaded, fault, double retry, target visible among 123, Back kept chat');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await Supabase.instance.dispose();
       return;
     }
     if (ids['uiPaging'] == true) {
